@@ -1,0 +1,8 @@
+work/
+x-tools/
+src/
+.build/
+build.log
+.config
+.config.old
+.wget-hsts
