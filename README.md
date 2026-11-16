@@ -25,8 +25,19 @@ Limits:
 - No HiFi4 intrinsics in C. The assembler knows the HiFi4 and FLIX
   instructions, so such code can be written in assembly.
 - Software floating point: the FPU works on the HiFi4 AE_DR registers, which GCC can't
-  allocate. Use it from assembly (`wfr`/`rfr`, `madd.s`, `recip0.s`, 2-way SIMD with
-  `ae_l32x2`); it is ~15x faster than soft float for multiply-add.
+  allocate. Use it through `hwfp` (below) or your own assembly; it is ~15x faster than
+  soft float for multiply-add.
+
+## hwfp
+
+FPU helpers for GCC builds: `hwfp/include/hwfp.h` (scalar `hwfp_madd`, `hwfp_recip`,
+`hwfp_div`, `hwfp_tanh`, `hwfp_sigmoid`, ...) and 2-way SIMD array functions
+(`hwfp_vdot`, `hwfp_vaxpy`, `hwfp_vmul`, `hwfp_vadd`, `hwfp_vtanh`, `hwfp_vsigmoid`,
+`hwfp_vglu`). CMake: `include(cmake/hwfp.cmake)`, link `hwfp`.
+
+Measured at 300 MHz (cycles per element): dot product 1.7 (soft float 113), tanh 22
+(soft float 2,365), max error 6e-5. Thread context only; the FPU is coprocessor 1, so
+without an RTOS set CPENABLE bit 1 first. Arrays 8-byte aligned.
 - Windowed ABI.
 
 ## Contents
@@ -37,6 +48,7 @@ Limits:
 | `cadence/xtensa/` | Cadence runtime headers (HAL, XOS, core config) | MIT (notice in each file) |
 | `cadence/hal-src/` | Cadence HAL sources | MIT (notice in each file) |
 | `compat/` | Replacements for the TIE intrinsic headers and two Cadence headers that can't be redistributed | GPL-3.0-or-later |
+| `hwfp/` | FPU helpers | GPL-3.0-or-later; tanh/sigmoid from Opus, BSD-3-Clause (`LICENSES/BSD-3-Clause-Opus.txt`) |
 | `build.sh`, `defconfig`, `Containerfile`, `cmake/` | Build files | GPL-3.0-or-later |
 
 Changed from Cadence's originals: `cadence/xtensa/config/system.h` selects newlib
