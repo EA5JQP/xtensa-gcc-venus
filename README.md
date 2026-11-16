@@ -24,7 +24,9 @@ Limits:
 
 - No HiFi4 intrinsics in C. The assembler knows the HiFi4 and FLIX
   instructions, so such code can be written in assembly.
-- Software floating point: the core's GCC configuration disables the FPU.
+- Software floating point: the FPU works on the HiFi4 AE_DR registers, which GCC can't
+  allocate. Use it from assembly (`wfr`/`rfr`, `madd.s`, `recip0.s`, 2-way SIMD with
+  `ae_l32x2`); it is ~15x faster than soft float for multiply-add.
 - Windowed ABI.
 
 ## Contents
