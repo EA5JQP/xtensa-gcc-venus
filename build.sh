@@ -18,6 +18,10 @@ cp overlay/gcc/xtensa-config.h "$stage/gcc/include/"
 for d in libc/sys/xtensa/include libc/machine/xtensa/include libc/include; do
     mkdir -p "$stage/newlib/newlib/$d/xtensa/config"
     cp cadence/xtensa/config/*.h "$stage/newlib/newlib/$d/xtensa/config/"
+    # newlib must see the core as GCC does: GCC doesn't use this core's FPU
+    # (soft float), so newlib must not rely on it either (e.g. its sqrtf).
+    sed -i -E 's/^(#define[[:space:]]+XCHAL_HAVE_(FP|USER_SPFPU)[A-Z_]*[[:space:]]+)1/\10/' \
+        "$stage/newlib/newlib/$d/xtensa/config/core-isa.h"
 done
 chmod -R u+w "$stage"
 mkdir -p work/overlay src
