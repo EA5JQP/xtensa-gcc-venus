@@ -35,7 +35,7 @@ FPU helpers for GCC builds: `hwfp/include/hwfp.h` (scalar `hwfp_madd`, `hwfp_rec
 (`hwfp_vdot`, `hwfp_vaxpy`, `hwfp_vmul`, `hwfp_vadd`, `hwfp_vtanh`, `hwfp_vsigmoid`,
 `hwfp_vglu`). CMake: `include(cmake/hwfp.cmake)`, link `hwfp`.
 
-Measured at 300 MHz (cycles per element): dot product 1.7 (soft float 113), tanh 22
+Measured at 300 MHz (cycles per element): dot product 1.7 (soft float 113), tanh 14
 (soft float 2,365), max error 6e-5. Thread context only; the FPU is coprocessor 1, so
 without an RTOS set CPENABLE bit 1 first. Arrays 8-byte aligned.
 - Windowed ABI.
