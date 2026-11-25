@@ -4,8 +4,9 @@
  * AE_DR register, so a 64-bit load (ae_l32x2) brings in two elements; a
  * 32-bit load (ae_l32) replicates one into both halves (odd tail).
  *
- * Windowed ABI, GCC soft-float convention: pointers and ints in a2..a7, a
- * float result in a2. Arrays 8-byte aligned.
+ * Windowed ABI; pointers and ints in a2..a7. A float result is returned in
+ * aed0 by GCC with HiFi4 FPU support (__XTENSA_HIFI_VFPU__, Cadence's
+ * convention), in a2 by older soft-float GCC builds. Arrays 8-byte aligned.
  *
  * tanh/sigmoid: Opus' tanh_approx/sigmoid_approx (BSD-3-Clause, Copyright (c)
  * 2018 Mozilla, 2008-2011 Octasic Inc., 2012-2017 Jean-Marc Valin).
@@ -55,7 +56,11 @@ hwfp_tanh_k:				/* N0 N1 N2 D0 D1 D2 */
 	ae_l32.i aed2, a1, 4
 	add.s	aed1, aed1, aed2
 	add.s	aed1, aed1, aed6
+#if __XTENSA_HIFI_VFPU__
+	ae_mov	aed0, aed1
+#else
 	rfr	a2, aed1
+#endif
 	retw
 
 /* ---- void hwfp_vaxpy(float *y, const float *a, const float *x, int n) ------ */

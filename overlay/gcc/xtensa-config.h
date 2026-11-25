@@ -89,19 +89,25 @@
 #define XCHAL_HAVE_BOOLEANS		1
 
 #undef XCHAL_HAVE_FP
-#define XCHAL_HAVE_FP			0
+#define XCHAL_HAVE_FP			1
 
 #undef XCHAL_HAVE_FP_DIV
-#define XCHAL_HAVE_FP_DIV		0
+#define XCHAL_HAVE_FP_DIV		1
 
 #undef XCHAL_HAVE_FP_RECIP
-#define XCHAL_HAVE_FP_RECIP		0
+#define XCHAL_HAVE_FP_RECIP		1
 
 #undef XCHAL_HAVE_FP_SQRT
-#define XCHAL_HAVE_FP_SQRT		0
+#define XCHAL_HAVE_FP_SQRT		1
 
 #undef XCHAL_HAVE_FP_RSQRT
-#define XCHAL_HAVE_FP_RSQRT		0
+#define XCHAL_HAVE_FP_RSQRT		1
+
+/* The FP Option instructions above are those of the HiFi4 Vector FPU, on the
+   AE_DR registers (GCC: FP registers named aed0..aed15, Cadence's float
+   calling convention).  */
+#undef XCHAL_HAVE_HIFI4_VFPU
+#define XCHAL_HAVE_HIFI4_VFPU		1
 
 #undef XCHAL_HAVE_DFP_ACCEL
 #define XCHAL_HAVE_DFP_ACCEL		0

@@ -3,16 +3,17 @@
  * either toolchain.
  *
  * The core's FPU (HiFi4 Vector FP) works on the 64-bit AE_DR registers
- * (aed0..aed15), 2-way SIMD. GCC can't allocate those registers and compiles
- * float C to soft float (~15x slower for multiply-add, 4-7x for libm;
- * apps/fp_bench). This module gives the hot operations a hardware path:
+ * (aed0..aed15), 2-way SIMD. This toolchain's GCC compiles float C to it
+ * (__XTENSA_HIFI_VFPU__) but doesn't vectorize; older builds used soft float
+ * (~15x slower for multiply-add, 4-7x for libm; apps/fp_bench). This module
+ * gives the hot operations a hardware path:
  *
- *   GCC:       scalar helpers as inline assembly (values moved with wfr/rfr),
- *              array functions as SIMD assembly loops (src/hwfp_vec.S);
+ *   GCC:       array functions as SIMD assembly loops (src/hwfp_vec.S);
+ *              scalar helpers in plain C, or with a soft-float GCC as inline
+ *              assembly (values moved with wfr/rfr);
  *   xt-clang:  the same API in plain C (src/hwfp_vec.c), which xt-clang
  *              compiles to the FPU itself. (Inline assembly with fixed AE_DR
- *              registers isn't safe there: xt-clang keeps floats in them and
- *              ignores clobbers.)
+ *              registers isn't safe with a compiler that allocates them.)
  *
  * tanh/sigmoid are Opus' rational approximations (dnn/vec.h, tanh_approx and
  * sigmoid_approx; BSD-3-Clause, Copyright (c) 2018 Mozilla, 2008-2011 Octasic
@@ -55,7 +56,7 @@ void hwfp_vglu(float *y, const float *x, const float *g, int n);	/* y[i] = x[i]*
 #define HWFP_TANH_D1 413.36801147f
 #define HWFP_TANH_D2 11.88600922f
 
-#if defined(__clang__) || defined(__XCC__)
+#if defined(__clang__) || defined(__XCC__) || defined(__XTENSA_HIFI_VFPU__)
 
 static inline float hwfp_madd(float acc, float a, float b) { return acc + a * b; }
 static inline float hwfp_mul(float a, float b) { return a * b; }
@@ -73,7 +74,7 @@ static inline float hwfp_tanh(float x)
 	return hwfp_max(-1.0f, hwfp_min(1.0f, num * x / den));
 }
 
-#else	/* GCC: inline assembly; GCC never uses AE_DR, so nothing to clobber */
+#else	/* soft-float GCC: inline assembly; it never uses AE_DR, so nothing to clobber */
 
 static inline uint32_t hwfp_bits_(float f)
 {

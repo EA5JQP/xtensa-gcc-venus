@@ -10,6 +10,7 @@ CONTAINER=${CONTAINER:-podman}
 
 # crosstool-NG overlay: a tarball whose files sit where each source tree
 # expects them (GCC, binutils; newlib also needs the core configuration).
+# GCC also gets patches/gcc/<version>/*.patch (HiFi4 FPU support).
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/binutils/bfd" "$stage/binutils/include" "$stage/gcc/include"
@@ -19,10 +20,6 @@ cp overlay/gcc/xtensa-config.h "$stage/gcc/include/"
 for d in libc/sys/xtensa/include libc/machine/xtensa/include libc/include; do
     mkdir -p "$stage/newlib/newlib/$d/xtensa/config"
     cp cadence/xtensa/config/*.h "$stage/newlib/newlib/$d/xtensa/config/"
-    # newlib must see the core as GCC does: GCC doesn't use this core's FPU
-    # (soft float), so newlib must not rely on it either (e.g. its sqrtf).
-    sed -i -E 's/^(#define[[:space:]]+XCHAL_HAVE_(FP|USER_SPFPU)[A-Z_]*[[:space:]]+)1/\10/' \
-        "$stage/newlib/newlib/$d/xtensa/config/core-isa.h"
 done
 chmod -R u+w "$stage"
 mkdir -p work/overlay src
