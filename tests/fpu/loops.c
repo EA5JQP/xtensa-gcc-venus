@@ -32,6 +32,14 @@ NI float sqrts(const float *x, int n)
 { float s = 0; for (int i = 0; i < n; i++) s += sqrtf(x[i]); return s; }
 NI int nested(int n, int m)
 { int s = 0; for (int i = 0; i < n; i++) for (int j = 0; j < m; j++) s += i ^ j; return s; }
+NI float stride2(const float *x, int n)	/* post-increment by 8 */
+{ float s = 0; for (int i = 0; i < n; i += 2) s += x[i] * 0.5f; return s; }
+NI float backwards(const float *x, int n)	/* post-increment by -4 */
+{ float s = 0; for (int i = n - 1; i >= 0; i--) s = s * 0.75f + x[i]; return s; }
+NI void fill(float *y, float v, int n)	/* stores only */
+{ for (int i = 0; i < n; i++) y[i] = v + (float)i; }
+NI void interleave(float *y, const float *a, const float *b, int n)
+{ for (int i = 0; i < n; i++) { y[2 * i] = a[i]; y[2 * i + 1] = b[i] * 2.0f; } }
 NI int early(const int *a, int n)
 { for (int i = 0; i < n; i++) if (a[i] == 777) return i; return -1; }
 
@@ -44,6 +52,7 @@ int main(void)
 		ia[i] = i * 2654435761u >> 7;
 	}
 	ia[600] = 777;
+	static float fy[2048];
 	for (unsigned k = 0; k < sizeof ns / sizeof ns[0]; k++) {
 		int n = ns[k];
 		unsigned un = n < 0 ? 0 : n;
@@ -53,6 +62,11 @@ int main(void)
 		       n, (double)dot(fa, fb, n), isum(ia, n), usum(ia, un), count_down(n), stride(ia, n),
 		       from(ia, n, 300), ptrloop(ia, ia + (n < 0 ? 0 : n)), dowhile(n), (double)y0,
 		       (double)sqrts(fb, n), nested(n > 50 ? 50 : n, 3), early(ia, n));
+		int m = n > 1000 ? 1000 : n;
+		float f0 = 0, i0 = 0, i1 = 0;
+		if (m > 0) { fill(fy, 0.25f, m); f0 = fy[m - 1]; interleave(fy, fa, fb, m); i0 = fy[2 * m - 2]; i1 = fy[2 * m - 1]; }
+		printf("  stride2=%a back=%a fill=%a inter=%a,%a\n", (double)stride2(fa, n),
+		       (double)backwards(fa, n > 1000 ? 1000 : n), (double)f0, (double)i0, (double)i1);
 	}
 	return 0;
 }
