@@ -27,6 +27,7 @@
  *     set CPENABLE bit 1 first;
  *   - arrays for the hwfp_v* functions 8-byte aligned; any n.
  *
+ * SPDX-FileCopyrightText: 2026 ea5jqp
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #ifndef HWFP_H

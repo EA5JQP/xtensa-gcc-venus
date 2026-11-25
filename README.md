@@ -56,5 +56,5 @@ as the C library.
 
 ## License
 
-GPL-3.0-or-later (`LICENSE`) except where noted above; license texts in
+Copyright (C) 2026 ea5jqp. GPL-3.0-or-later (`LICENSE`) except where noted above; license texts in
 `LICENSES/`.

@@ -3,6 +3,7 @@
  * (<xtensa/tie/xt_*.h>), which map XT_* intrinsics to xt-clang builtins.
  * Only the intrinsics this project uses, as inline assembly.
  *
+ * SPDX-FileCopyrightText: 2026 ea5jqp
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #ifndef XT_GCC_COMPAT_CORE_H

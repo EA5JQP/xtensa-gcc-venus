@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 ea5jqp
 # SPDX-License-Identifier: GPL-3.0-or-later
 # libxthal for the GNU toolchain: Cadence's Xtensa HAL (xthal_* functions:
 # cache maintenance, cache attributes, window spill, interrupt constants),

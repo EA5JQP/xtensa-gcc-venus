@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 ea5jqp
 # SPDX-License-Identifier: GPL-3.0-or-later
 # libhwfp: floating point on the HiFi4 FPU (hwfp/include/hwfp.h). GCC builds
 # get the SIMD assembly, other compilers the portable C version.

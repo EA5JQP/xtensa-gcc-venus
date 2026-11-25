@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 ea5jqp
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Build the toolchain into x-tools/xtensa-venus-elf (about 20 min).

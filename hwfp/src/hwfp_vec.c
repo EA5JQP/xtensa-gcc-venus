@@ -2,6 +2,7 @@
  * hwfp array functions for xt-clang builds (see include/hwfp.h): plain C,
  * which xt-clang compiles to the FPU. GCC builds use hwfp_vec.S.
  *
+ * SPDX-FileCopyrightText: 2026 ea5jqp
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "hwfp.h"

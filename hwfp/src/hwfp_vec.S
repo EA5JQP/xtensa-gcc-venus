@@ -10,6 +10,7 @@
  * tanh/sigmoid: Opus' tanh_approx/sigmoid_approx (BSD-3-Clause, Copyright (c)
  * 2018 Mozilla, 2008-2011 Octasic Inc., 2012-2017 Jean-Marc Valin).
  *
+ * SPDX-FileCopyrightText: 2026 ea5jqp
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 

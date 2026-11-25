@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 ea5jqp
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Build environment for crosstool-NG (used by build.sh).
 FROM docker.io/library/ubuntu:22.04

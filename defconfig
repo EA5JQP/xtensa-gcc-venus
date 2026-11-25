@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 ea5jqp
 # SPDX-License-Identifier: GPL-3.0-or-later
 CT_CONFIG_VERSION="4"
 CT_EXPERIMENTAL=y
