@@ -7,8 +7,13 @@ registers aed0..aed15, which have their own loads, stores and moves
 registers, and pass and return float and complex float in them as
 Cadence's compiler does (named arguments of non-variadic functions,
 aed0..aed15, then the stack).  Float constants are built in AR registers
-(L32R/MOVI + WFR) or with CONST.S.  libgcc: hifi-sf.S replaces
-ieee754-sf.S, with FPU helpers and wrappers for the soft-float ones.
+(L32R/MOVI + WFR) or with CONST.S.  sqrtf is inlined (the correctly
+rounded SQRT.S sequence).  libgcc: hifi-sf.S replaces ieee754-sf.S, with
+FPU helpers and wrappers for the soft-float ones.
+
+Also, for all cores with the Loop Option: loops entered at the bottom
+(no copied loop header, as at -Os) get a zero-overhead loop, LOOPNEZ
+with the count minus one, instead of a decrement and branch.
 
 SPDX-FileCopyrightText: 2026 ea5jqp
 SPDX-License-Identifier: GPL-3.0-or-later
@@ -59,7 +64,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  #undef TARGET_MUST_PASS_IN_STACK
  #define TARGET_MUST_PASS_IN_STACK must_pass_in_stack_var_size
  #undef TARGET_FUNCTION_ARG_ADVANCE
-@@ -673,6 +674,97 @@
+@@ -673,6 +674,163 @@
  }
  
  
@@ -154,10 +159,76 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +}
 +
 +
++/* Expand DST = sqrtf (X) for the HiFi4 Vector FPU: the SQRT.S sequence
++   of libgcc's ieee754-sf.S (correctly rounded), in SSA form.  */
++
++void
++xtensa_expand_sqrtsf (rtx dst, rtx x)
++{
++  auto reg = [] () { return gen_reg_rtx (SFmode); };
++  auto cst = [&] (int imm) {	/* CONST.S: 0 = 0.0, 3 = 0.5 */
++    rtx r = reg ();
++    emit_insn (gen_hifi_const_s (r, GEN_INT (imm)));
++    return r;
++  };
++  auto maddn = [&] (rtx acc, rtx a, rtx b) {	/* acc + a * b */
++    rtx r = reg ();
++    emit_insn (gen_hifi_maddn_s (r, acc, a, b));
++    return r;
++  };
++  auto neg = [&] (rtx a) {
++    rtx r = reg ();
++    emit_insn (gen_negsf2 (r, a));
++    return r;
++  };
++  rtx f0, f1, f2, f3, f4, f5, f6, f7;
++
++  x = force_reg (SFmode, x);
++  f2 = reg ();
++  emit_insn (gen_hifi_sqrt0_s (f2, x));
++  f3 = maddn (cst (0), f2, f2);
++  f4 = reg ();
++  emit_insn (gen_hifi_nexp01_s (f4, x));
++  f0 = cst (3);
++  rtx t = reg ();
++  emit_insn (gen_hifi_addexp_s (t, f4, f0));
++  f4 = t;
++  f0 = maddn (f0, f3, f4);
++  f3 = reg ();
++  emit_insn (gen_hifi_nexp01_s (f3, x));
++  f5 = neg (f3);
++  f2 = maddn (f2, f0, f2);
++  f0 = maddn (cst (0), f5, f2);
++  f6 = maddn (cst (0), f2, f4);
++  f4 = cst (3);
++  f7 = maddn (cst (0), f4, f2);
++  f3 = maddn (f3, f0, f0);
++  f4 = maddn (f4, f6, f2);
++  f2 = neg (f7);
++  f0 = maddn (f0, f3, f2);
++  f7 = maddn (f7, f4, f7);
++  f2 = reg ();
++  emit_insn (gen_hifi_mksadj_s (f2, x));
++  f1 = reg ();
++  emit_insn (gen_hifi_nexp01_s (f1, x));
++  f1 = maddn (f1, f0, f0);
++  f3 = neg (f7);
++  t = reg ();
++  emit_insn (gen_hifi_addexpm_s (t, f0, f2));
++  f0 = t;
++  t = reg ();
++  emit_insn (gen_hifi_addexp_s (t, f3, f2));
++  f3 = t;
++  t = reg ();
++  emit_insn (gen_hifi_divn_s (t, f0, f1, f3));
++  emit_move_insn (dst, t);
++}
++
++
  /* Make normal rtx_code into something we can index from an array.  */
  
  static enum internal_test
-@@ -2729,10 +2821,61 @@
+@@ -2729,10 +2887,61 @@
  /* Initialize CUMULATIVE_ARGS for a function.  */
  
  void
@@ -220,7 +291,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  }
  
  
-@@ -2742,10 +2885,21 @@
+@@ -2742,10 +2951,21 @@
  xtensa_function_arg_advance (cumulative_args_t cum,
  			     const function_arg_info &arg)
  {
@@ -244,7 +315,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    max = MAX_ARGS_IN_REGISTERS;
  
    words = ((arg.promoted_size_in_bytes () + UNITS_PER_WORD - 1)
-@@ -2769,10 +2923,18 @@
+@@ -2769,10 +2989,18 @@
  		       bool incoming_p)
  {
    CUMULATIVE_ARGS *cum = get_cumulative_args (cum_v);
@@ -264,7 +335,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    arg_words = &cum->arg_words;
    regbase = (incoming_p ? GP_ARG_FIRST : GP_OUTGOING_ARG_FIRST);
    max = MAX_ARGS_IN_REGISTERS;
-@@ -2881,7 +3043,11 @@
+@@ -2881,7 +3109,11 @@
  	  else if (GP_REG_P (regno))
  	    temp = ((regno & 1) == 0 || (size <= UNITS_PER_WORD));
  	  else if (FP_REG_P (regno))
@@ -277,7 +348,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  	  else if (BR_REG_P (regno))
  	    temp = (TARGET_BOOLEANS && (mode == CCmode));
  	  else
-@@ -4728,6 +4894,10 @@
+@@ -4728,6 +4960,10 @@
  xtensa_function_value (const_tree valtype, const_tree func ATTRIBUTE_UNUSED,
  		       bool outgoing)
  {
@@ -288,7 +359,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    return gen_rtx_REG ((INTEGRAL_TYPE_P (valtype)
  		       && TYPE_PRECISION (valtype) < BITS_PER_WORD)
  		      ? SImode : TYPE_MODE (valtype),
-@@ -4739,6 +4909,9 @@
+@@ -4739,6 +4975,9 @@
  static rtx
  xtensa_libcall_value (machine_mode mode, const_rtx fun ATTRIBUTE_UNUSED)
  {
@@ -298,7 +369,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    return gen_rtx_REG ((GET_MODE_CLASS (mode) == MODE_INT
  		       && GET_MODE_SIZE (mode) < UNITS_PER_WORD)
  		      ? SImode : mode, GP_RETURN_FIRST);
-@@ -4749,6 +4922,8 @@
+@@ -4749,6 +4988,8 @@
  static bool
  xtensa_function_value_regno_p (const unsigned int regno)
  {
@@ -307,7 +378,138 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    return IN_RANGE (regno, GP_RETURN_FIRST, GP_RETURN_LAST);
  }
  
-@@ -5180,6 +5355,18 @@
+@@ -4935,9 +5176,10 @@
+ xtensa_can_use_doloop_p (const widest_int &, const widest_int &,
+ 			 unsigned int loop_depth, bool entered_at_top)
+ {
+-  /* Considering limitations in the hardware, only use doloop
+-     for innermost loops which must be entered from the top.  */
+-  if (loop_depth > 1 || !entered_at_top)
++  /* Considering limitations in the hardware, only use doloop for
++     innermost loops.  Loops entered at the bottom (no header copy, as at
++     -Os) get a LOOPNEZ if hwloop_optimize can rearrange them.  */
++  if (loop_depth > 1)
+     return false;
+ 
+   return true;
+@@ -4958,6 +5200,102 @@
+   return NULL;
+ }
+ 
++/* Return true if INSN is a real instruction (not a note, label, USE or
++   CLOBBER).  */
++
++static bool
++xtensa_active_insn_p (rtx_insn *insn)
++{
++  return (NONDEBUG_INSN_P (insn)
++	  && GET_CODE (PATTERN (insn)) != USE
++	  && GET_CODE (PATTERN (insn)) != CLOBBER);
++}
++
++/* LOOP is entered at the bottom: its only entry is an unconditional jump
++   to a block holding just the loop end, and the body follows that jump
++   (code without a copied loop header, as at -Os):
++
++	 j	.Ltest
++     .Lhead:
++	 <body>
++     .Ltest:
++	 <loop_end: if (--iter != 0) goto .Lhead>
++
++   The body runs ITER - 1 times (ITER >= 1).  Replace the jump with
++	 addi	iter, iter, -1
++	 loopnez iter, .Lhead_LEND
++   which falls into the body, or skips the loop when ITER - 1 is zero.
++   Return false, changing nothing, if LOOP isn't like that.  */
++
++static bool
++hwloop_optimize_bottom_entry (hwloop_info loop)
++{
++  edge entry_edge;
++  basic_block entry_bb, test_bb;
++  rtx_insn *jump, *insn, *next;
++
++  if (vec_safe_length (loop->incoming) != 1)
++    goto fail;
++  entry_edge = (*loop->incoming)[0];
++  entry_bb = entry_edge->src;
++  test_bb = loop->incoming_dest;
++
++  /* The entry block ends with a plain jump to the loop end block...  */
++  jump = BB_END (entry_bb);
++  if (!JUMP_P (jump) || !simplejump_p (jump)
++      || JUMP_LABEL (jump) != BB_HEAD (test_bb)
++      || (entry_edge->flags & (EDGE_FALLTHRU | EDGE_COMPLEX))
++      || !single_succ_p (entry_bb))
++    goto fail;
++
++  /* ... which holds nothing but the loop end...  */
++  if (BLOCK_FOR_INSN (loop->loop_end) != test_bb)
++    goto fail;
++  FOR_BB_INSNS (test_bb, insn)
++    if (insn != loop->loop_end && xtensa_active_insn_p (insn))
++      goto fail;
++
++  /* ... and the loop head comes right after the jump (and its barrier).  */
++  for (next = NEXT_INSN (jump);
++       next && (NOTE_P (next) || BARRIER_P (next) || DEBUG_INSN_P (next));
++       next = NEXT_INSN (next))
++    ;
++  if (entry_bb->next_bb != loop->head || next != loop->start_label)
++    goto fail;
++
++  emit_insn_before (gen_addsi3 (loop->iter_reg, loop->iter_reg,
++				constm1_rtx), jump);
++  emit_insn_before (gen_zero_cost_loop_start_nez (loop->iter_reg,
++						  loop->start_label,
++						  loop->iter_reg), jump);
++  /* The entry block now falls into the loop head: drop the jump and the
++     barrier after it.  */
++  for (insn = NEXT_INSN (jump); insn != loop->start_label; insn = next)
++    {
++      next = NEXT_INSN (insn);
++      if (BARRIER_P (insn))
++	delete_insn (insn);
++    }
++  delete_insn (jump);
++  redirect_edge_succ (entry_edge, loop->head);
++  entry_edge->flags |= EDGE_FALLTHRU;
++  /* Nothing jumps to the loop end block any more: drop its label, or
++     xtensa_emit_loop_end would pad the loop with a NOP.  */
++  if (LABEL_P (BB_HEAD (test_bb)) && LABEL_NUSES (BB_HEAD (test_bb)) == 0)
++    delete_insn (BB_HEAD (test_bb));
++
++  if (dump_file)
++    fprintf (dump_file, ";; loop %d entered at the bottom: LOOPNEZ\n",
++	     loop->loop_no);
++  return true;
++
++ fail:
++  if (dump_file)
++    fprintf (dump_file, ";; loop %d is not entered from head\n",
++	     loop->loop_no);
++  return false;
++}
++
+ /* Optimize LOOP.  */
+ 
+ static bool
+@@ -4986,12 +5324,7 @@
+     }
+ 
+   if (loop->incoming_dest != loop->head)
+-    {
+-      if (dump_file)
+-	fprintf (dump_file, ";; loop %d is not entered from head\n",
+-		 loop->loop_no);
+-      return false;
+-    }
++    return hwloop_optimize_bottom_entry (loop);
+ 
+   if (loop->has_call || loop->has_asm)
+     {
+@@ -5180,6 +5513,18 @@
  	call_used_regs[i] = !!(call_used_regs[i] & c_mask);
      }
  
@@ -401,7 +603,22 @@ diff -ruN a/gcc/config/xtensa/xtensa.h b/gcc/config/xtensa/xtensa.h
 diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
 --- a/gcc/config/xtensa/xtensa.md
 +++ b/gcc/config/xtensa/xtensa.md
-@@ -1177,7 +1177,9 @@
+@@ -41,6 +41,14 @@
+   UNSPEC_LSETUP_START
+   UNSPEC_LSETUP_END
+   UNSPEC_FRAME_BLOCKAGE
++  UNSPEC_FP_CONST
++  UNSPEC_FP_SQRT0
++  UNSPEC_FP_NEXP01
++  UNSPEC_FP_MKSADJ
++  UNSPEC_FP_ADDEXP
++  UNSPEC_FP_ADDEXPM
++  UNSPEC_FP_MADDN
++  UNSPEC_FP_DIVN
+ ])
+ 
+ (define_c_enum "unspecv" [
+@@ -1177,7 +1185,9 @@
    "trunc.s\t%0, %1, 0"
    [(set_attr "type"	"fconv")
     (set_attr "mode"	"SF")
@@ -412,7 +629,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  
  (define_insn "fixuns_truncsfsi2"
    [(set (match_operand:SI 0 "register_operand" "=a")
-@@ -1186,7 +1188,9 @@
+@@ -1186,7 +1196,9 @@
    "utrunc.s\t%0, %1, 0"
    [(set_attr "type"	"fconv")
     (set_attr "mode"	"SF")
@@ -423,7 +640,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  
  (define_insn "floatsisf2"
    [(set (match_operand:SF 0 "register_operand" "=f")
-@@ -1195,7 +1199,9 @@
+@@ -1195,7 +1207,9 @@
    "float.s\t%0, %1, 0"
    [(set_attr "type"	"fconv")
     (set_attr "mode"	"SF")
@@ -434,7 +651,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  
  (define_insn "floatunssisf2"
    [(set (match_operand:SF 0 "register_operand" "=f")
-@@ -1204,7 +1210,9 @@
+@@ -1204,7 +1218,9 @@
    "ufloat.s\t%0, %1, 0"
    [(set_attr "type"	"fconv")
     (set_attr "mode"	"SF")
@@ -445,7 +662,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  
  
  ;; Data movement instructions.
-@@ -1435,6 +1443,22 @@
+@@ -1435,6 +1451,22 @@
  	(match_operand:SF 1 "general_operand" ""))]
    ""
  {
@@ -468,7 +685,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
    if (!TARGET_CONST16 && !TARGET_AUTO_LITPOOLS && CONSTANT_P (operands[1]))
      operands[1] = force_const_mem (SFmode, operands[1]);
  
-@@ -1450,27 +1474,47 @@
+@@ -1450,27 +1482,47 @@
  })
  
  (define_insn "movsf_internal"
@@ -534,7 +751,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
    [(set_attr "type"	"farith,fload,fstore,move,load,store,move,farith,farith,move,move,load,load,store")
     (set_attr "mode"	"SF")
     (set_attr "length"	"3,3,3,2,2,2,3,3,3,3,6,3,3,3")])
-@@ -1517,7 +1561,7 @@
+@@ -1517,7 +1569,7 @@
  {
    if (TARGET_SERIALIZE_VOLATILE && volatile_refs_p (PATTERN (insn)))
      output_asm_insn ("memw", operands);
@@ -543,7 +760,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  }
    [(set_attr "type"	"fload")
     (set_attr "mode"	"SF")
-@@ -1533,7 +1577,7 @@
+@@ -1533,7 +1585,7 @@
  {
    if (TARGET_SERIALIZE_VOLATILE && volatile_refs_p (PATTERN (insn)))
      output_asm_insn ("memw", operands);
@@ -552,7 +769,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  }
    [(set_attr "type"	"fstore")
     (set_attr "mode"	"SF")
-@@ -1558,6 +1602,81 @@
+@@ -1558,6 +1610,145 @@
    DONE;
  })
  
@@ -631,10 +848,99 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
 +  DONE;
 +})
 +
++;; Square root (HiFi4 Vector FPU): the SQRT.S sequence of libgcc's
++;; ieee754-sf.S, correctly rounded, as Cadence's compiler inlines it.
++;; MADDN.S, ADDEXP.S, ADDEXPM.S and DIVN.S modify their destination;
++;; SQRT0.S, NEXP01.S, MKSADJ.S and CONST.S only write it.
++
++(define_insn "hifi_const_s"
++  [(set (match_operand:SF 0 "register_operand" "=f")
++	(unspec:SF [(match_operand:SI 1 "const_int_operand" "")]
++		   UNSPEC_FP_CONST))]
++  "TARGET_HIFI_VFPU"
++  "const.s\t%0, %1"
++  [(set_attr "type"	"farith")
++   (set_attr "mode"	"SF")
++   (set_attr "length"	"3")])
++
++(define_int_iterator FP_SEED [UNSPEC_FP_SQRT0 UNSPEC_FP_NEXP01 UNSPEC_FP_MKSADJ])
++(define_int_attr fp_seed [(UNSPEC_FP_SQRT0 "sqrt0") (UNSPEC_FP_NEXP01 "nexp01")
++			  (UNSPEC_FP_MKSADJ "mksadj")])
++
++(define_insn "hifi_<fp_seed>_s"
++  [(set (match_operand:SF 0 "register_operand" "=f")
++	(unspec:SF [(match_operand:SF 1 "register_operand" "f")] FP_SEED))]
++  "TARGET_HIFI_VFPU"
++  "<fp_seed>.s\t%0, %1"
++  [(set_attr "type"	"farith")
++   (set_attr "mode"	"SF")
++   (set_attr "length"	"11")])
++
++(define_int_iterator FP_ADDEXP [UNSPEC_FP_ADDEXP UNSPEC_FP_ADDEXPM])
++(define_int_attr fp_addexp [(UNSPEC_FP_ADDEXP "addexp") (UNSPEC_FP_ADDEXPM "addexpm")])
++
++(define_insn "hifi_<fp_addexp>_s"
++  [(set (match_operand:SF 0 "register_operand" "=f")
++	(unspec:SF [(match_operand:SF 1 "register_operand" "0")
++		    (match_operand:SF 2 "register_operand" "f")] FP_ADDEXP))]
++  "TARGET_HIFI_VFPU"
++  "<fp_addexp>.s\t%0, %2"
++  [(set_attr "type"	"farith")
++   (set_attr "mode"	"SF")
++   (set_attr "length"	"11")])
++
++(define_int_iterator FP_MADDN [UNSPEC_FP_MADDN UNSPEC_FP_DIVN])
++(define_int_attr fp_maddn [(UNSPEC_FP_MADDN "maddn") (UNSPEC_FP_DIVN "divn")])
++
++(define_insn "hifi_<fp_maddn>_s"
++  [(set (match_operand:SF 0 "register_operand" "=f")
++	(unspec:SF [(match_operand:SF 1 "register_operand" "0")
++		    (match_operand:SF 2 "register_operand" "f")
++		    (match_operand:SF 3 "register_operand" "f")] FP_MADDN))]
++  "TARGET_HIFI_VFPU"
++  "<fp_maddn>.s\t%0, %2, %3"
++  [(set_attr "type"	"fmadd")
++   (set_attr "mode"	"SF")
++   (set_attr "length"	"3")])
++
++(define_expand "sqrtsf2"
++  [(set (match_operand:SF 0 "register_operand")
++	(sqrt:SF (match_operand:SF 1 "register_operand")))]
++  "TARGET_HIFI_VFPU && TARGET_HARD_FLOAT_SQRT"
++{
++  xtensa_expand_sqrtsf (operands[0], operands[1]);
++  DONE;
++})
++
  ;; 64-bit floating point moves
  
  (define_expand "movdf"
-@@ -2648,7 +2767,7 @@
+@@ -2308,6 +2499,24 @@
+    (set_attr "mode"	"none")
+    (set_attr "length"	"3")])
+ 
++;; The same with LOOPNEZ, which skips the loop when operand 0 is zero: for
++;; loops entered at the bottom (see hwloop_optimize).
++(define_insn "zero_cost_loop_start_nez"
++  [(set (pc)
++	(if_then_else (ne (match_operand:SI 2 "register_operand" "0")
++			  (const_int 1))
++		      (label_ref (match_operand 1 "" ""))
++		      (pc)))
++   (set (match_operand:SI 0 "register_operand" "=a")
++	(plus:SI (match_dup 0)
++		 (const_int -1)))
++   (unspec [(const_int 1)] UNSPEC_LSETUP_START)]
++  "TARGET_LOOPS && optimize"
++  "loopnez\t%0, %l1_LEND"
++  [(set_attr "type"	"jump")
++   (set_attr "mode"	"none")
++   (set_attr "length"	"3")])
++
+ (define_insn "zero_cost_loop_end"
+   [(set (pc)
+ 	(if_then_else (ne (match_operand:SI 2 "nonimmediate_operand" "0,0")
+@@ -2648,7 +2857,7 @@
  })
  
  (define_insn "call_value_internal"
@@ -643,7 +949,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  	(call (mem (match_operand:SI 1 "call_insn_operand" "nir"))
  	      (match_operand 2 "" "i")))]
    "!SIBLING_CALL_P (insn)"
-@@ -2690,7 +2809,7 @@
+@@ -2690,7 +2899,7 @@
  })
  
  (define_insn "sibcall_value_internal"
@@ -655,13 +961,14 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
 diff -ruN a/gcc/config/xtensa/xtensa-protos.h b/gcc/config/xtensa/xtensa-protos.h
 --- a/gcc/config/xtensa/xtensa-protos.h
 +++ b/gcc/config/xtensa/xtensa-protos.h
-@@ -61,9 +61,12 @@
+@@ -61,9 +61,13 @@
  extern bool xtensa_split1_finished_p (void);
  extern void xtensa_split_DI_reg_imm (rtx *);
  extern bool xtensa_match_CLAMPS_imms_p (rtx, rtx);
 +extern bool xtensa_fpmem_p (rtx);
 +extern int xtensa_const_s_imm (rtx);
 +extern rtx xtensa_sf_pool_address (rtx);
++extern void xtensa_expand_sqrtsf (rtx, rtx);
  
  #ifdef TREE_CODE
 -extern void init_cumulative_args (CUMULATIVE_ARGS *, int);
@@ -669,7 +976,7 @@ diff -ruN a/gcc/config/xtensa/xtensa-protos.h b/gcc/config/xtensa/xtensa-protos.
  #endif /* TREE_CODE */
  
  extern void print_operand (FILE *, rtx, int);
-@@ -75,6 +78,8 @@
+@@ -75,6 +79,8 @@
  
  extern void xtensa_setup_frame_addresses (void);
  extern int xtensa_debugger_regno (int);

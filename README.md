@@ -34,6 +34,8 @@ Floating point:
   float code. XOS enables it lazily per thread (thread stacks need
   `XCHAL_TOTAL_SA_SIZE` extra). Interrupt handlers must not use floats: XOS doesn't
   save the FPU around interrupts. These rules are the same as with xt-clang.
+- `sqrtf` is inlined (correctly rounded). At `-Os` GCC still calls it unless
+  `-fno-math-errno` is given: inlining with the errno check is size-gated in GCC.
 - GCC contracts `a * b + c` into `madd.s` (`-ffp-contract=fast`, GCC's default for
   GNU C); xt-clang doesn't. Use `-ffp-contract=off` for identical results.
 
@@ -66,6 +68,8 @@ needs a container image with Cadence's tools for the core (xt-clang, xt-run;
 - `abi`: calls in both directions between GCC and xt-clang code. Covers floats,
   complex floats, structs, variadic functions, stack overflow of arguments and
   callbacks. The output must match an all-xt-clang build.
+- `loops`: loop shapes with trip counts -1 to 1000; `-Os` and `-O2` must match `-O0`.
+  At `-Os` most of these are zero-overhead loops entered with `loopnez`.
 - `arith`: float operations, conversions and the libgcc helpers over 4,000 operands
   (specials included). Results must be bit-identical to xt-clang's build, and
   division and square root correctly rounded.

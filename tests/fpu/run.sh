@@ -19,7 +19,7 @@ cd "$dir"
 
 levels="O0 O2 Os"
 for o in $levels; do
-    for s in callee caller arith; do
+    for s in callee caller arith loops; do
         "${tools}gcc" -$o -mlongcalls -ffp-contract=off -c -o "${s}_gcc$o.o" "$s.c"
     done
 done
@@ -53,6 +53,7 @@ for o in '"$levels"'; do
     run abi_gcc_caller$o callee_xt.o caller_gcc$o.o
     run abi_gcc$o callee_gcc$o.o caller_gcc$o.o
     run arith_gcc$o arith_gcc$o.o lg/*.o
+    run loops$o loops_gcc$o.o lg/*.o
 done
 run hwfp hwfp_test_gcc.o hwfp_vec_gcc.o lg/*.o'
 
@@ -70,6 +71,9 @@ for o in $levels; do
     check "arith -$o" "cmp -s arith_ref.out arith_gcc$o.out"
     grep -v '^L\.' "arith_gcc$o.out" > "gcc$o.nonL" || true
     check "arith -$o (Cadence runtime)" "cmp -s cadence.nonL gcc$o.nonL"
+done
+for o in O2 Os; do
+    check "loops -$o" "cmp -s loopsO0.out loops$o.out"
 done
 check "div/sqrt correctly rounded" "grep -q '^inexact div/sqrt: 0$' arith_gccO2.out"
 for op in add sub mul div neg f2i f2u i2f u2f f2ll f2ull ll2f ull2f f2d d2f sqrt; do
