@@ -15,6 +15,10 @@ struct s2 fs2(struct s2 a, float b) { struct s2 r = { a.y + b, a.x - b }; return
 struct s3 fs3(struct s3 a, float b) { struct s3 r = { a.z, a.y * b, a.x }; return r; }
 float fva(int n, ...) { va_list ap; double s = 0; va_start(ap, n); for (int i = 0; i < n; i++) s = s * 3 + va_arg(ap, double); va_end(ap); return (float)s; }
 float fvn(float named, int n, ...) { va_list ap; double s = named; va_start(ap, n); for (int i = 0; i < n; i++) s = s * 3 + va_arg(ap, double); va_end(ap); return (float)s; }
+/* Unnamed complex floats: one 8-byte argument (not split into two floats),
+   on the stack when only a7 is left. */
+float fvc5(int a, int b, int c, int d, int e, ...) { va_list ap; va_start(ap, e); _Complex float x = va_arg(ap, _Complex float); int k = va_arg(ap, int); _Complex float y = va_arg(ap, _Complex float); va_end(ap); return __real__ x * 1000 + __imag__ x * 100 + k * 10 + __real__ y + __imag__ y * 0.5f + a + b + c + d + e; }
+float fvc4(int a, int b, int c, int d, ...) { va_list ap; va_start(ap, d); _Complex float x = va_arg(ap, _Complex float); int k = va_arg(ap, int); _Complex float y = va_arg(ap, _Complex float); va_end(ap); return __real__ x * 1000 + __imag__ x * 100 + k * 10 + __real__ y + __imag__ y * 0.5f + a + b + c + d; }
 double fd(float a, double b, float c) { return a + 2 * b + 3 * c; }
 float fints(int a,int b,int c,int d,int e,int f,int g, float x, int h, float y) { return a+2*b+3*c+4*d+5*e+6*f+7*g + 8*x + 9*h + 10*y; }
 float fcb(cb_t cb, float a, float b) { return cb(a, b) * 2 + cb(b, a); }

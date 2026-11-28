@@ -24,6 +24,8 @@ int main(void)
 	struct s3 a3 = { q, 2.0f, 3.0f }; struct s3 r3 = fs3(a3, 5.0f); pf("fs3.x", r3.x); pf("fs3.y", r3.y); pf("fs3.z", r3.z);
 	pf("fva", fva(4, 1.0, (double)q, 2.0, 3.0));
 	pf("fvn", fvn(q, 3, 1.0, 2.0, 3.0));
+	pf("fvc5", fvc5(1, 2, 3, 4, 5, 1.0f + q * __extension__ 1.0iF, 7, 3.0f + 4.0f * __extension__ 1.0iF));
+	pf("fvc4", fvc4(1, 2, 3, 4, q + 2.0f * __extension__ 1.0iF, 7, 3.0f + 4.0f * __extension__ 1.0iF));
 	pf("fd", (float)fd(q, 2.5, 3.5f));
 	pf("fints", fints(1,2,3,4,5,6,7, q, 9, 10.0f));
 	pf("fcb", fcb(fsub, q, 3.0f));

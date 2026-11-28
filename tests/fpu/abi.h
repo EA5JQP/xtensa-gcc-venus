@@ -16,6 +16,8 @@ struct s2 fs2(struct s2 a, float b);
 struct s3 fs3(struct s3 a, float b);
 float fva(int n, ...);
 float fvn(float named, int n, ...);
+float fvc5(int a, int b, int c, int d, int e, ...);
+float fvc4(int a, int b, int c, int d, ...);
 double fd(float a, double b, float c);
 float fints(int a,int b,int c,int d,int e,int f,int g, float x, int h, float y);
 float fcb(cb_t cb, float a, float b);

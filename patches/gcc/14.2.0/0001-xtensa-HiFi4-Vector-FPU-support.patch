@@ -19,18 +19,32 @@ post-increment ones (LSIP/SSIP, AE_L32.IP/AE_S32.L.IP).  Windowed ABI:
 LOCAL_REGNO marks a2..a7 as window registers, not live at the exit, so
 loop counters in them can get zero-overhead loops.
 
+Unnamed complex float arguments are one 8-byte argument, as for Cadence's
+compiler: va_arg reads them so (not as two floats).  FP loads and stores
+can't reach a literal through its address in a register (Z is a special
+memory constraint): the linker's relaxation moves and merges literals, and
+doesn't keep such pointers right.  Loops longer than LOOP reaches (about
+240 bytes) don't get a zero-overhead loop: the assembler's expansion of a
+far LOOP loses its alignment in the linker's relaxation.
+
 SPDX-FileCopyrightText: 2026 ea5jqp
 SPDX-License-Identifier: GPL-3.0-or-later
 
 diff -ruN a/gcc/config/xtensa/constraints.md b/gcc/config/xtensa/constraints.md
 --- a/gcc/config/xtensa/constraints.md
 +++ b/gcc/config/xtensa/constraints.md
-@@ -139,3 +139,10 @@
+@@ -139,3 +139,16 @@
   "Memory that is not in a literal pool."
   (and (match_code "mem")
        (match_test "! constantpool_mem_p (op)")))
 +
-+(define_memory_constraint "Z"
++;; A special memory constraint: LRA must not make a memory operand fit it by
++;; loading the address into a register.  For a literal (an equivalence
++;; substituted for a spilled pseudo), that address would be a pointer to the
++;; literal in another literal, which the linker's relaxation doesn't keep
++;; right when it moves or merges literals.  Such operands go through an AR
++;; register instead (L32R, WFR).
++(define_special_memory_constraint "Z"
 + "Memory that an FP register can be loaded from or stored to directly:
 +  not in a literal pool and, with the HiFi4 Vector FPU, a register plus
 +  an offset of -32 to 28."
@@ -353,7 +367,19 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  	  else if (BR_REG_P (regno))
  	    temp = (TARGET_BOOLEANS && (mode == CCmode));
  	  else
-@@ -4728,6 +4961,10 @@
+@@ -4002,7 +4235,10 @@
+     type = build_pointer_type (type);
+ 
+   /* Handle complex values as separate real and imaginary parts.  */
+-  if (TREE_CODE (type) == COMPLEX_TYPE)
++  /* Complex arguments passed as two scalars: read them so.  Complex
++     float isn't split with TARGET_HIFI_VFPU (xtensa_split_complex_arg):
++     unnamed, it's an 8-byte argument, as for Cadence's compiler.  */
++  if (TREE_CODE (type) == COMPLEX_TYPE && xtensa_split_complex_arg (type))
+     {
+       tree real_part, imag_part;
+ 
+@@ -4728,6 +4964,10 @@
  xtensa_function_value (const_tree valtype, const_tree func ATTRIBUTE_UNUSED,
  		       bool outgoing)
  {
@@ -364,7 +390,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    return gen_rtx_REG ((INTEGRAL_TYPE_P (valtype)
  		       && TYPE_PRECISION (valtype) < BITS_PER_WORD)
  		      ? SImode : TYPE_MODE (valtype),
-@@ -4739,6 +4976,9 @@
+@@ -4739,6 +4979,9 @@
  static rtx
  xtensa_libcall_value (machine_mode mode, const_rtx fun ATTRIBUTE_UNUSED)
  {
@@ -374,7 +400,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    return gen_rtx_REG ((GET_MODE_CLASS (mode) == MODE_INT
  		       && GET_MODE_SIZE (mode) < UNITS_PER_WORD)
  		      ? SImode : mode, GP_RETURN_FIRST);
-@@ -4749,6 +4989,8 @@
+@@ -4749,6 +4992,8 @@
  static bool
  xtensa_function_value_regno_p (const unsigned int regno)
  {
@@ -383,7 +409,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    return IN_RANGE (regno, GP_RETURN_FIRST, GP_RETURN_LAST);
  }
  
-@@ -4935,9 +5177,10 @@
+@@ -4935,9 +5180,10 @@
  xtensa_can_use_doloop_p (const widest_int &, const widest_int &,
  			 unsigned int loop_depth, bool entered_at_top)
  {
@@ -397,7 +423,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
      return false;
  
    return true;
-@@ -4958,6 +5201,186 @@
+@@ -4958,6 +5204,208 @@
    return NULL;
  }
  
@@ -581,24 +607,57 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +      }
 +}
 +
++/* An upper bound of the size in bytes of the body of LOOP, from its
++   start label to its loop end: the insn lengths, plus a MEMW for each
++   volatile access (%v) and a NOP the loop end may need.  INT_MAX if the
++   loop end doesn't follow the start label.  */
++
++static int
++xtensa_loop_body_size (hwloop_info loop)
++{
++  int size = 3;
++  rtx_insn *insn;
++
++  for (insn = loop->start_label; insn && insn != loop->loop_end;
++       insn = NEXT_INSN (insn))
++    if (NONDEBUG_INSN_P (insn))
++      {
++	size += get_attr_length (insn);
++	if (TARGET_SERIALIZE_VOLATILE && volatile_refs_p (PATTERN (insn)))
++	  size += 3;
++      }
++  return insn ? size : INT_MAX;
++}
++
  /* Optimize LOOP.  */
  
  static bool
-@@ -4986,12 +5409,7 @@
+@@ -4985,14 +5433,21 @@
+       return false;
      }
  
-   if (loop->incoming_dest != loop->head)
--    {
--      if (dump_file)
+-  if (loop->incoming_dest != loop->head)
++  /* LOOP reaches a loop end up to 256 bytes on.  The assembler expands
++     a LOOP to a farther one with a sequence that sets LBEG and LEND, but
++     the linker's relaxation doesn't keep the start of such a loop
++     aligned (the core then faults on the loopback).  Bodies that long
++     gain little from a zero-overhead loop anyway.  */
++  if (xtensa_loop_body_size (loop) > 240)
+     {
+       if (dump_file)
 -	fprintf (dump_file, ";; loop %d is not entered from head\n",
 -		 loop->loop_no);
--      return false;
--    }
-+    return hwloop_optimize_bottom_entry (loop);
++	fprintf (dump_file, ";; loop %d is too long\n", loop->loop_no);
+       return false;
+     }
  
++  if (loop->incoming_dest != loop->head)
++    return hwloop_optimize_bottom_entry (loop);
++
    if (loop->has_call || loop->has_asm)
      {
-@@ -5157,6 +5575,9 @@
+       if (dump_file)
+@@ -5157,6 +5612,9 @@
       with old MDEP_REORGS that are not CFG based.  Recompute it now.  */
    compute_bb_for_insn ();
  
@@ -608,7 +667,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    df_analyze ();
  
    /* Doloop optimization.  */
-@@ -5180,6 +5601,18 @@
+@@ -5180,6 +5638,18 @@
  	call_used_regs[i] = !!(call_used_regs[i] & c_mask);
      }
  
@@ -799,7 +858,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
    if (!TARGET_CONST16 && !TARGET_AUTO_LITPOOLS && CONSTANT_P (operands[1]))
      operands[1] = force_const_mem (SFmode, operands[1]);
  
-@@ -1450,27 +1482,47 @@
+@@ -1450,27 +1482,48 @@
  })
  
  (define_insn "movsf_internal"
@@ -830,8 +889,9 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
 +    /* HiFi4 Vector FPU: float constants are built in AR registers (see
 +       movsf); don't let the earlier passes turn them back into SFmode
 +       literal loads, which would end up in FP registers through an
-+       address register.  */
-+    && !(TARGET_HIFI_VFPU && can_create_pseudo_p ()
++       address register.  LRA's own loads of literals (into AR registers,
++       its reloads) are fine: can_create_pseudo_p is still true then.  */
++    && !(TARGET_HIFI_VFPU && can_create_pseudo_p () && !lra_in_progress
 +	 && constantpool_mem_p (operands[1])))"
 +{
 +  static const char *const templates[] =
@@ -865,7 +925,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
    [(set_attr "type"	"farith,fload,fstore,move,load,store,move,farith,farith,move,move,load,load,store")
     (set_attr "mode"	"SF")
     (set_attr "length"	"3,3,3,2,2,2,3,3,3,3,6,3,3,3")])
-@@ -1517,7 +1569,7 @@
+@@ -1517,7 +1570,7 @@
  {
    if (TARGET_SERIALIZE_VOLATILE && volatile_refs_p (PATTERN (insn)))
      output_asm_insn ("memw", operands);
@@ -874,7 +934,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  }
    [(set_attr "type"	"fload")
     (set_attr "mode"	"SF")
-@@ -1533,7 +1585,7 @@
+@@ -1533,7 +1586,7 @@
  {
    if (TARGET_SERIALIZE_VOLATILE && volatile_refs_p (PATTERN (insn)))
      output_asm_insn ("memw", operands);
@@ -883,7 +943,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  }
    [(set_attr "type"	"fstore")
     (set_attr "mode"	"SF")
-@@ -1558,6 +1610,145 @@
+@@ -1558,6 +1611,177 @@
    DONE;
  })
  
@@ -921,6 +981,38 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
 +
 +  real_from_target (&r, &l, SFmode);
 +  operands[4] = const_double_from_real_value (r, SFmode);
++})
++
++;; The same when the constant was synthesized (xtensa_constantsynth: 0.5,
++;; 1.0 and 2.0 are MOVI and SLLI), as the split of SFmode literal loads into
++;; AR registers above does.
++(define_peephole2
++  [(set (match_operand:SI 0 "register_operand")
++	(match_operand:SI 1 "const_int_operand"))
++   (set (match_dup 0)
++	(ashift:SI (match_dup 0)
++		   (match_operand:SI 2 "const_int_operand")))
++   (set (match_operand:SF 3 "register_operand")
++	(match_operand:SF 4 "register_operand"))]
++  "TARGET_HIFI_VFPU
++   && FP_REG_P (REGNO (operands[3]))
++   && GP_REG_P (REGNO (operands[0]))
++   && REGNO (operands[4]) == REGNO (operands[0])
++   && IN_RANGE (INTVAL (operands[2]), 0, 31)
++   && xtensa_const_s_imm (GEN_INT (trunc_int_for_mode
++				     ((unsigned HOST_WIDE_INT) INTVAL (operands[1])
++				      << INTVAL (operands[2]), SImode))) >= 0
++   && peep2_reg_dead_p (3, operands[0])"
++  [(set (match_dup 3) (match_dup 5))]
++{
++  HOST_WIDE_INT v = trunc_int_for_mode ((unsigned HOST_WIDE_INT)
++					INTVAL (operands[1])
++					<< INTVAL (operands[2]), SImode);
++  long l = xtensa_const_s_bits (xtensa_const_s_imm (GEN_INT (v)));
++  REAL_VALUE_TYPE r;
++
++  real_from_target (&r, &l, SFmode);
++  operands[5] = const_double_from_real_value (r, SFmode);
 +})
 +
 +;; A float literal loaded into an FP register through its address (the
@@ -1029,7 +1121,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  ;; 64-bit floating point moves
  
  (define_expand "movdf"
-@@ -2308,6 +2499,24 @@
+@@ -2308,6 +2532,24 @@
     (set_attr "mode"	"none")
     (set_attr "length"	"3")])
  
@@ -1054,7 +1146,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  (define_insn "zero_cost_loop_end"
    [(set (pc)
  	(if_then_else (ne (match_operand:SI 2 "nonimmediate_operand" "0,0")
-@@ -2648,7 +2857,7 @@
+@@ -2648,7 +2890,7 @@
  })
  
  (define_insn "call_value_internal"
@@ -1063,7 +1155,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  	(call (mem (match_operand:SI 1 "call_insn_operand" "nir"))
  	      (match_operand 2 "" "i")))]
    "!SIBLING_CALL_P (insn)"
-@@ -2690,7 +2899,7 @@
+@@ -2690,7 +2932,7 @@
  })
  
  (define_insn "sibcall_value_internal"
