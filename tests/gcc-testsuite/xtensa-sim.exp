@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: 2026 ea5jqp
+# SPDX-License-Identifier: GPL-3.0-or-later
+# DejaGnu board: venus_hifi4 in Cadence's instruction set simulator (xt-run).
+# Programs run locally: xgcc-xtsim makes each one a script that runs xt-run.
+load_generic_config "unix"
+process_multilib_options ""
+unset_board_info isremote
+set_board_info isremote 0
+# above the 240 + 1200 s of the program script (xgcc-xtsim)
+set_board_info gcc,timeout 1500
+set_board_info compiler "[find_gcc]"
+set_board_info needs_status_wrapper 0
+set_board_info gdb,noinferiorio 1
+# bare metal: traps (division by zero, ...) don't become signals
+set_board_info gcc,signal_suppress 1

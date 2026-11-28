@@ -1,0 +1,68 @@
+#!/bin/bash
+# SPDX-FileCopyrightText: 2026 ea5jqp
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# GCC_UNDER_TEST for the GCC testsuite in Cadence's simulator. Compile-only
+# runs (-c, -S, -E, ...) go straight to the GCC under test. Links compile and
+# combine everything with that GCC (-r, no libraries), then link with this
+# toolchain's ld, newlib and libgcc.a, as real programs are, plus Cadence's
+# startup code, vectors, HAL and linker script for xt-run (XT_CORE) and the
+# simulator system calls of sim-rt.c.
+# The output is OUT.elf, and OUT a script that runs it in xt-run (so DejaGnu
+# runs it like a native program).
+#
+#   XGCC    the GCC under test, e.g. ".../gcc/xgcc -B.../gcc/"
+#   NEWLIB  its newlib: lib/libc.a, lib/libm.a
+#   LD      its ld
+#   SIM_RT  sim-rt.c compiled with it
+#   XT_CORE Cadence's files for the core (.../venus_hifi4/xtensa-elf)
+set -e
+read -r -a gcc <<< "${XGCC:?XGCC not set}"
+: "${NEWLIB:?}" "${LD:?}" "${SIM_RT:?}" "${XT_CORE:?}"
+
+link=1
+for a in "$@"; do
+    case $a in -c|-S|-E|-fsyntax-only|-M|-MM|-MD|-MMD|--version|-v|-print-*|-dumpversion|-dumpmachine) link=0 ;; esac
+done
+[ $# -eq 0 ] && link=0
+[ $link = 0 ] && exec "${gcc[@]}" "$@"
+
+out=a.out; args=(); libs=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        -o) out=$2; shift ;;
+        -o*) out=${1#-o} ;;
+        -lc|-lm) ;;  # newlib's, below
+        -l*|-L*) libs+=("$1") ;;
+        -Wl,*|-static|-nostdlib|-nostartfiles) ;;
+        *) args+=("$1") ;;
+    esac
+    shift
+done
+libgcc=$("${gcc[@]}" -print-libgcc-file-name)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+# -flinker-output=nolto-rel: LTO code generation happens in this step
+lto=()
+case " ${args[*]} " in *" -flto"*) lto=(-flinker-output=nolto-rel -Wno-complain-wrong-lang) ;; esac
+"${gcc[@]}" -mlongcalls "${args[@]}" -nostdlib -r "${lto[@]}" -o "$tmp/test.o"
+c=$XT_CORE
+"$LD" --no-warn-rwx-segments --no-warn-execstack -T "$c/lib/sim/ldscripts/elf32xtensa.x" \
+    -o "$out.elf" "$c/arch/lib/crt1-sim.o" "$c/lib/xcc/crti.o" "$c/lib/xcc/crtbegin.o" \
+    "$c/arch/lib/_sharedvectors.o" "$c/arch/lib/_vectors.o" "$tmp/test.o" "$SIM_RT" \
+    "${libs[@]}" -L"$c/arch/lib" --start-group "$NEWLIB/lib/libc.a" "$NEWLIB/lib/libm.a" \
+    "$libgcc" -lhandler-reset -lhandlers-sim -lhal --end-group \
+    "$c/lib/xcc/crtend.o" "$c/lib/xcc/crtn.o"
+# The "executable" DejaGnu runs: the program in the simulator, with the
+# program's exit status. Programs that take more than 4 minutes in the
+# cycle-accurate model run again in the fast functional one (--turbo).
+# timeout kills the simulator's whole process group (xt-run's iss too).
+elf="$(cd "$(dirname "$out")" && pwd)/$(basename "$out").elf"
+cat > "$out" <<EOS
+#!/bin/sh
+timeout -k 5 240 xt-run --exit_with_target_code --nosummary "$elf" "\$@" < /dev/null
+rc=\$?
+[ \$rc -eq 124 ] || [ \$rc -eq 137 ] || exit \$rc
+exec timeout -k 5 1200 xt-run --turbo --exit_with_target_code --nosummary "$elf" "\$@" < /dev/null
+EOS
+chmod +x "$out"

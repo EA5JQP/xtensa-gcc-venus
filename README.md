@@ -16,7 +16,11 @@ The toolchain ends up in `x-tools/xtensa-venus-elf/`.
 
 - Compile with `-mlongcalls -isystem compat -isystem cadence` (`compat` first).
 - Link with `-nostdlib`, your linker script, `libxthal`, `-lc -lgcc`, and the
-  newlib system calls (`_sbrk`, `_write`, `_exit`, ...).
+  newlib system calls (`_sbrk`, `_write`, `_exit`, ...). newlib also leaves
+  `abort`, `signal` and `raise` to the application
+  (`tests/gcc-testsuite/sim-rt.c` has them all for Cadence's simulator).
+- newlib's `printf`/`scanf` have no floating point, `long long` or C99 formats
+  (`%f`, `%g`, `%lld`, `%zu`, ...): crosstool-NG's defaults.
 - `libxthal` (Cadence HAL): `include(cmake/xthal.cmake)` with
   `XTENSA_GCC_SUPPORT` set to this directory.
 
@@ -74,6 +78,25 @@ needs a container image with Cadence's tools for the core (xt-clang, xt-run;
   (specials included). Results must be bit-identical to xt-clang's build, and
   division and square root correctly rounded.
 
+`tests/gcc-testsuite/` runs GCC's C testsuite (c-torture, ieee, builtins,
+gcc.dg, gcc.dg/torture, gcc.target/xtensa) in the same simulator, in parallel:
+
+```sh
+tests/gcc-testsuite/run-all.sh . OUTDIR [JOBS]    # after ./build.sh; image: tests/gcc-testsuite/Containerfile
+```
+
+It uses the build tree's compiler and links like real programs: this toolchain's
+ld, newlib and libgcc, with Cadence's startup code, vectors, HAL and linker script
+for xt-run, and `sim-rt.c` for the system calls. Programs that run longer than
+4 minutes in the cycle-accurate model get re-run in xt-run's turbo mode.
+
+Results (GCC 14.2, this patch): 88,571 expected passes, 118 unexpected
+failures, 381 unresolved. What's left: warning and dump-scan tests that
+expect other targets' optimizations (`uninit-*`, `visibility-d`, ...);
+`printf` float/`long long` formats (newlib, above); `a < b || a > b` raises
+no FE_INVALID on NaN (`pr91323`; upstream GCC emits LTGT as a quiet
+`ueq.s`).
+
 ## Contents
 
 | Path | What | License |
@@ -83,7 +106,7 @@ needs a container image with Cadence's tools for the core (xt-clang, xt-run;
 | `cadence/hal-src/` | Cadence HAL sources | MIT (notice in each file) |
 | `compat/` | Replacements for the TIE intrinsic headers and two Cadence headers that can't be redistributed | GPL-3.0-or-later |
 | `patches/gcc/` | GCC changes: HiFi4 FPU support | GPL-3.0-or-later |
-| `tests/` | FPU tests | GPL-3.0-or-later |
+| `tests/` | FPU tests, GCC testsuite harness | GPL-3.0-or-later |
 | `hwfp/` | FPU helpers | GPL-3.0-or-later; tanh/sigmoid from Opus, BSD-3-Clause (`LICENSES/BSD-3-Clause-Opus.txt`) |
 | `build.sh`, `defconfig`, `Containerfile`, `cmake/` | Build files | GPL-3.0-or-later |
 

@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 ea5jqp
+# SPDX-License-Identifier: GPL-3.0-or-later
+# GCC testsuite runner: Cadence's tools for the core (xt-clang to link,
+# xt-run to execute; from XT_IMAGE, not redistributable) plus DejaGnu.
+ARG XT_IMAGE=localhost/hifi4-dsp-env:test
+FROM ${XT_IMAGE}
+USER root
+RUN export DEBIAN_FRONTEND=noninteractive && apt-get update -y && apt-get install -y --no-install-recommends \
+      dejagnu expect make python3 && rm -rf /var/lib/apt/lists/*
+USER build
