@@ -18,6 +18,12 @@ mkdir -p "$out"
 out=$(cd "$out" && pwd)
 build=/work/work/xtensa-venus-elf/build/build-cc-gcc-final/gcc
 newlib=/work/x-tools/xtensa-venus-elf/xtensa-venus-elf
+# The build tree's site.exp names the target (xtensa-venus-elf). Without it
+# DejaGnu would test for the host: every result would be wrong. It is made by
+# "make site.exp" in the gcc build directory (reconfiguring removes it).
+[ -f "$tree${build#/work}/site.exp" ] || {
+    echo "No site.exp in the build tree: run 'make site.exp' in ${build#/work/}" >&2
+    exit 1; }
 podman run --rm --userns=keep-id --security-opt label=disable \
     -v "$tree:/work" -v "$here:/harness:ro" -v "$out:/out" -w /out \
     -e XGCC="$build/xgcc -B$build/ -isystem $newlib/include" \
@@ -25,6 +31,7 @@ podman run --rm --userns=keep-id --security-opt label=disable \
     -e SIM_RT=/out/sim-rt.o -e XT_CORE=/opt/hifi4/RI-2021.7-linux/venus_hifi4/xtensa-elf \
     -e DEJAGNU=/harness/site.exp \
     xtensa-gcc-test sh -c '
+set -e
 cp '"$build"'/site.exp site.exp
 # temporary files and executables in OUTDIR (one per run)
 echo "set tmpdir /out" >> site.exp

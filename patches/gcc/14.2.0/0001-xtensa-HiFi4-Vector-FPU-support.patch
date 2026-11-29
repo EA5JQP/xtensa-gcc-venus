@@ -27,13 +27,22 @@ doesn't keep such pointers right.  Loops longer than LOOP reaches (about
 240 bytes) don't get a zero-overhead loop: the assembler's expansion of a
 far LOOP loses its alignment in the linker's relaxation.
 
+2 x float vectors (V2SFmode, xtensa-modes.def) in the AE_DR registers:
+AE_L32X2/AE_S32X2 loads and stores (with post-increment), the FP
+instructions on both halves (add, sub, mul, min, max, neg, abs, madd,
+msub), lanes (AE_SEL16I) and reductions, so the vectorizer handles float
+loops.  A vectorization cost model keeps in-order reductions (strict FP)
+scalar, where lane extracts make them slower.  Vectors are passed and
+returned in memory, as Cadence's compiler does.  Also roundf, floorf,
+ceilf, truncf and rintf (FIROUND.S ...) and MIN.S/MAX.S.
+
 SPDX-FileCopyrightText: 2026 ea5jqp
 SPDX-License-Identifier: GPL-3.0-or-later
 
 diff -ruN a/gcc/config/xtensa/constraints.md b/gcc/config/xtensa/constraints.md
 --- a/gcc/config/xtensa/constraints.md
 +++ b/gcc/config/xtensa/constraints.md
-@@ -139,3 +139,16 @@
+@@ -139,3 +139,25 @@
   "Memory that is not in a literal pool."
   (and (match_code "mem")
        (match_test "! constantpool_mem_p (op)")))
@@ -50,31 +59,63 @@ diff -ruN a/gcc/config/xtensa/constraints.md b/gcc/config/xtensa/constraints.md
 +  an offset of -32 to 28."
 + (and (match_code "mem")
 +      (match_test "xtensa_fpmem_p (op)")))
++
++;; The same for V2SFmode (AE_L32X2.I/AE_S32X2.I: offsets -64..56 in steps of
++;; 8), as an ordinary memory constraint: LRA may load a far address into a
++;; register.  Unlike SFmode, V2SFmode values never come from literals
++;; (xtensa_cannot_force_const_mem) and have no AR fallback.
++(define_memory_constraint "Q"
++ "Memory that a V2SFmode value can be loaded from or stored to directly."
++ (and (match_code "mem")
++      (match_test "xtensa_fpmem_p (op)")))
 diff -ruN a/gcc/config/xtensa/predicates.md b/gcc/config/xtensa/predicates.md
 --- a/gcc/config/xtensa/predicates.md
 +++ b/gcc/config/xtensa/predicates.md
-@@ -161,7 +161,7 @@
+@@ -161,7 +161,22 @@
  
  (define_predicate "fpmem_offset_operand"
    (and (match_code "const_int")
 -       (match_test "xtensa_mem_offset (INTVAL (op), SFmode)")))
 +       (match_test "xtensa_fpmem_offset_p (INTVAL (op))")))
++
++;; A zero vector (HiFi4 Vector FPU: CONST.S).
++(define_predicate "const0_operand"
++  (and (match_code "const_vector")
++       (match_test "op == CONST0_RTX (mode)")))
++
++;; A V2SFmode element number.
++(define_predicate "const_0_to_1_operand"
++  (and (match_code "const_int")
++       (match_test "IN_RANGE (INTVAL (op), 0, 1)")))
++
++;; Post-increment of an AE_L32X2.IP/AE_S32X2.IP (HiFi4 Vector FPU).
++(define_predicate "fpmem_v2sf_offset_operand"
++  (and (match_code "const_int")
++       (match_test "xtensa_fpmem_offset_mode_p (INTVAL (op), V2SFmode)")))
  
  (define_predicate "reload_operand"
    (match_code "mem")
 diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 --- a/gcc/config/xtensa/xtensa.cc
 +++ b/gcc/config/xtensa/xtensa.cc
-@@ -144,6 +144,8 @@
+@@ -144,6 +144,16 @@
  static rtx xtensa_function_value (const_tree, const_tree, bool);
  static rtx xtensa_libcall_value (machine_mode, const_rtx);
  static bool xtensa_function_value_regno_p (const unsigned int);
 +static bool xtensa_split_complex_arg (const_tree);
 +static void xtensa_fp_postinc (void);
++static bool xtensa_vector_mode_supported_p (machine_mode);
++static machine_mode xtensa_preferred_simd_mode (scalar_mode);
++static bool xtensa_can_change_mode_class (machine_mode, machine_mode,
++					  reg_class_t);
++static bool xtensa_pass_by_reference (cumulative_args_t,
++				      const function_arg_info &);
++static int xtensa_builtin_vectorization_cost (enum vect_cost_for_stmt,
++					      tree, int);
  static unsigned int xtensa_function_arg_boundary (machine_mode,
  						  const_tree);
  static void xtensa_init_builtins (void);
-@@ -243,7 +245,7 @@
+@@ -243,7 +253,7 @@
  #define TARGET_FUNCTION_VALUE_REGNO_P xtensa_function_value_regno_p
  
  #undef TARGET_SPLIT_COMPLEX_ARG
@@ -83,7 +124,26 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  #undef TARGET_MUST_PASS_IN_STACK
  #define TARGET_MUST_PASS_IN_STACK must_pass_in_stack_var_size
  #undef TARGET_FUNCTION_ARG_ADVANCE
-@@ -673,6 +675,163 @@
+@@ -303,6 +313,18 @@
+ #undef TARGET_ASM_OUTPUT_ADDR_CONST_EXTRA
+ #define TARGET_ASM_OUTPUT_ADDR_CONST_EXTRA xtensa_output_addr_const_extra
+ 
++#undef TARGET_VECTOR_MODE_SUPPORTED_P
++#define TARGET_VECTOR_MODE_SUPPORTED_P xtensa_vector_mode_supported_p
++#undef TARGET_VECTORIZE_PREFERRED_SIMD_MODE
++#define TARGET_VECTORIZE_PREFERRED_SIMD_MODE xtensa_preferred_simd_mode
++#undef TARGET_CAN_CHANGE_MODE_CLASS
++#define TARGET_CAN_CHANGE_MODE_CLASS xtensa_can_change_mode_class
++#undef TARGET_PASS_BY_REFERENCE
++#define TARGET_PASS_BY_REFERENCE xtensa_pass_by_reference
++#undef TARGET_VECTORIZE_BUILTIN_VECTORIZATION_COST
++#define TARGET_VECTORIZE_BUILTIN_VECTORIZATION_COST \
++  xtensa_builtin_vectorization_cost
++
+ #undef TARGET_LEGITIMATE_CONSTANT_P
+ #define TARGET_LEGITIMATE_CONSTANT_P xtensa_legitimate_constant_p
+ 
+@@ -673,6 +695,193 @@
  }
  
  
@@ -93,6 +153,17 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +bool
 +xtensa_fpmem_offset_p (HOST_WIDE_INT v)
 +{
++  return xtensa_fpmem_offset_mode_p (v, SFmode);
++}
++
++/* The same for MODE: SFmode, or V2SFmode (AE_L32X2.I/AE_S32X2.I, -64..56
++   in steps of 8).  */
++
++bool
++xtensa_fpmem_offset_mode_p (HOST_WIDE_INT v, machine_mode mode)
++{
++  if (mode == V2SFmode)
++    return (v & 7) == 0 && IN_RANGE (v, -64, 56);
 +  if (TARGET_HIFI_VFPU)
 +    return (v & 3) == 0 && IN_RANGE (v, -32, 28);
 +  return xtensa_mem_offset (v, SFmode);
@@ -117,7 +188,8 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +  return (GET_CODE (addr) == PLUS
 +	  && (REG_P (XEXP (addr, 0)) || SUBREG_P (XEXP (addr, 0)))
 +	  && CONST_INT_P (XEXP (addr, 1))
-+	  && xtensa_fpmem_offset_p (INTVAL (XEXP (addr, 1))));
++	  && xtensa_fpmem_offset_mode_p (INTVAL (XEXP (addr, 1)),
++					 GET_MODE (op)));
 +}
 +
 +
@@ -177,6 +249,24 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +  return NULL_RTX;
 +}
 +
++
++/* Expand a move of the V2SFmode constant SRC (a CONST_VECTOR) to DST: zero
++   with CONST.S, the others from their two floats.  */
++
++void
++xtensa_expand_v2sf_const (rtx dst, rtx src)
++{
++  rtx e0, e1;
++
++  if (src == CONST0_RTX (V2SFmode))
++    {
++      emit_insn (gen_rtx_SET (dst, src));
++      return;
++    }
++  e0 = force_reg (SFmode, CONST_VECTOR_ELT (src, 0));
++  e1 = force_reg (SFmode, CONST_VECTOR_ELT (src, 1));
++  emit_insn (gen_rtx_SET (dst, gen_rtx_VEC_CONCAT (V2SFmode, e0, e1)));
++}
 +
 +/* Expand DST = sqrtf (X) for the HiFi4 Vector FPU: the SQRT.S sequence
 +   of libgcc's ieee754-sf.S (correctly rounded), in SSA form.  */
@@ -247,7 +337,20 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  /* Make normal rtx_code into something we can index from an array.  */
  
  static enum internal_test
-@@ -2729,10 +2888,61 @@
+@@ -2681,8 +2890,11 @@
+ /* Implement TARGET_CANNOT_FORCE_CONST_MEM.  */
+ 
+ static bool
+-xtensa_cannot_force_const_mem (machine_mode mode ATTRIBUTE_UNUSED, rtx x)
++xtensa_cannot_force_const_mem (machine_mode mode, rtx x)
+ {
++  /* Literals are only 4-byte aligned; AE_L32X2.I needs 8.  */
++  if (mode == V2SFmode)
++    return true;
+   return xtensa_tls_referenced_p (x);
+ }
+ 
+@@ -2729,10 +2941,61 @@
  /* Initialize CUMULATIVE_ARGS for a function.  */
  
  void
@@ -310,7 +413,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  }
  
  
-@@ -2742,10 +2952,21 @@
+@@ -2742,10 +3005,21 @@
  xtensa_function_arg_advance (cumulative_args_t cum,
  			     const function_arg_info &arg)
  {
@@ -334,7 +437,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    max = MAX_ARGS_IN_REGISTERS;
  
    words = ((arg.promoted_size_in_bytes () + UNITS_PER_WORD - 1)
-@@ -2769,10 +2990,18 @@
+@@ -2769,10 +3043,18 @@
  		       bool incoming_p)
  {
    CUMULATIVE_ARGS *cum = get_cumulative_args (cum_v);
@@ -354,20 +457,37 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    arg_words = &cum->arg_words;
    regbase = (incoming_p ? GP_ARG_FIRST : GP_OUTGOING_ARG_FIRST);
    max = MAX_ARGS_IN_REGISTERS;
-@@ -2881,7 +3110,11 @@
+@@ -2879,9 +3161,17 @@
+ 	    temp = (TARGET_MAC16
+ 		    && (mclass == MODE_INT) && (size <= UNITS_PER_WORD));
  	  else if (GP_REG_P (regno))
- 	    temp = ((regno & 1) == 0 || (size <= UNITS_PER_WORD));
+-	    temp = ((regno & 1) == 0 || (size <= UNITS_PER_WORD));
++	    /* V2SFmode (2 x float, HiFi4 Vector FPU) only in FP registers,
++	       where its lanes are in the hardware's order.  */
++	    temp = (mode != V2SFmode
++		    && ((regno & 1) == 0 || (size <= UNITS_PER_WORD)));
  	  else if (FP_REG_P (regno))
 -	    temp = (TARGET_HARD_FLOAT && (mode == SFmode));
 +	    temp = (TARGET_HARD_FLOAT
 +		    && (mode == SFmode
++			|| (TARGET_HIFI_VFPU && mode == V2SFmode)
 +			/* Complex float arguments and return values.  */
 +			|| (TARGET_HIFI_VFPU && mode == SCmode
 +			    && regno < FP_REG_LAST)));
  	  else if (BR_REG_P (regno))
  	    temp = (TARGET_BOOLEANS && (mode == CCmode));
  	  else
-@@ -4002,7 +4235,10 @@
+@@ -2927,6 +3217,9 @@
+ static unsigned int
+ xtensa_hard_regno_nregs (unsigned int regno, machine_mode mode)
+ {
++  /* An AE_DR register holds 2 floats.  */
++  if (FP_REG_P (regno) && mode == V2SFmode)
++    return 1;
+   if (FP_REG_P (regno))
+     return CEIL (GET_MODE_SIZE (mode), UNITS_PER_FPREG);
+   return CEIL (GET_MODE_SIZE (mode), UNITS_PER_WORD);
+@@ -4002,7 +4295,10 @@
      type = build_pointer_type (type);
  
    /* Handle complex values as separate real and imaginary parts.  */
@@ -379,7 +499,17 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
      {
        tree real_part, imag_part;
  
-@@ -4728,6 +4964,10 @@
+@@ -4718,6 +5014,9 @@
+ static bool
+ xtensa_return_in_memory (const_tree type, const_tree fntype ATTRIBUTE_UNUSED)
+ {
++  /* 2 x float vectors: in memory, as Cadence's compiler does.  */
++  if (TYPE_MODE (type) == V2SFmode)
++    return true;
+   return ((unsigned HOST_WIDE_INT) int_size_in_bytes (type)
+ 	  > (unsigned) (GP_RETURN_LAST - GP_RETURN_FIRST + 1) * UNITS_PER_WORD);
+ }
+@@ -4728,6 +5027,10 @@
  xtensa_function_value (const_tree valtype, const_tree func ATTRIBUTE_UNUSED,
  		       bool outgoing)
  {
@@ -390,7 +520,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    return gen_rtx_REG ((INTEGRAL_TYPE_P (valtype)
  		       && TYPE_PRECISION (valtype) < BITS_PER_WORD)
  		      ? SImode : TYPE_MODE (valtype),
-@@ -4739,6 +4979,9 @@
+@@ -4739,6 +5042,9 @@
  static rtx
  xtensa_libcall_value (machine_mode mode, const_rtx fun ATTRIBUTE_UNUSED)
  {
@@ -400,7 +530,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    return gen_rtx_REG ((GET_MODE_CLASS (mode) == MODE_INT
  		       && GET_MODE_SIZE (mode) < UNITS_PER_WORD)
  		      ? SImode : mode, GP_RETURN_FIRST);
-@@ -4749,6 +4992,8 @@
+@@ -4749,6 +5055,8 @@
  static bool
  xtensa_function_value_regno_p (const unsigned int regno)
  {
@@ -409,7 +539,89 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    return IN_RANGE (regno, GP_RETURN_FIRST, GP_RETURN_LAST);
  }
  
-@@ -4935,9 +5180,10 @@
+@@ -4922,6 +5230,9 @@
+ static bool
+ xtensa_legitimate_constant_p (machine_mode mode ATTRIBUTE_UNUSED, rtx x)
+ {
++  /* Only zero (CONST.S); movv2sf builds the others from floats.  */
++  if (GET_MODE (x) == V2SFmode)
++    return x == CONST0_RTX (V2SFmode);
+   if (CONST_INT_P (x))
+     return TARGET_AUTO_LITPOOLS || TARGET_CONST16
+ 	   || xtensa_simm12b (INTVAL (x));
+@@ -4929,15 +5240,82 @@
+   return !xtensa_tls_referenced_p (x);
+ }
+ 
++/* Implement TARGET_VECTOR_MODE_SUPPORTED_P.  */
++
++static bool
++xtensa_vector_mode_supported_p (machine_mode mode)
++{
++  return TARGET_HIFI_VFPU && mode == V2SFmode;
++}
++
++/* Implement TARGET_VECTORIZE_PREFERRED_SIMD_MODE.  */
++
++static machine_mode
++xtensa_preferred_simd_mode (scalar_mode mode)
++{
++  if (TARGET_HIFI_VFPU && mode == SFmode)
++    return V2SFmode;
++  return word_mode;
++}
++
++/* Implement TARGET_CAN_CHANGE_MODE_CLASS.  In an FP register a float is
++   in the low half (element 1 of a V2SFmode value), so V2SFmode and the
++   other modes can't be reinterpreted there.  */
++
++static bool
++xtensa_can_change_mode_class (machine_mode from, machine_mode to,
++			      reg_class_t rclass)
++{
++  if ((from == V2SFmode) != (to == V2SFmode))
++    return !reg_classes_intersect_p (rclass, FP_REGS);
++  return true;
++}
++
++/* Implement TARGET_VECTORIZE_BUILTIN_VECTORIZATION_COST, for V2SFmode on
++   the HiFi4 Vector FPU.  Taking a lane out (vec_to_scalar) or moving lanes
++   (vec_perm, vec_construct) is AE_SEL16I plus usually a move: 2.  That makes
++   in-order (fold-left) reductions, a lane extract and a scalar add per
++   element, cost more than the scalar loop, as they run.  There are no
++   unaligned AE_L32X2/AE_S32X2: the vectorizer must peel or version.  */
++
++static int
++xtensa_builtin_vectorization_cost (enum vect_cost_for_stmt type_of_cost,
++				   tree vectype, int misalign)
++{
++  switch (type_of_cost)
++    {
++    case vec_to_scalar:
++    case vec_perm:
++    case vec_construct:
++      return 2;
++    case unaligned_load:
++    case unaligned_store:
++      return 100;
++    default:
++      return default_builtin_vectorization_cost (type_of_cost, vectype,
++						 misalign);
++    }
++}
++
++/* Implement TARGET_PASS_BY_REFERENCE: 2 x float vectors, as Cadence's
++   compiler does (they never go in AR registers).  */
++
++static bool
++xtensa_pass_by_reference (cumulative_args_t, const function_arg_info &arg)
++{
++  return arg.mode == V2SFmode;
++}
++
+ /* Implement TARGET_CAN_USE_DOLOOP_P.  */
+ 
+ static bool
  xtensa_can_use_doloop_p (const widest_int &, const widest_int &,
  			 unsigned int loop_depth, bool entered_at_top)
  {
@@ -423,7 +635,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
      return false;
  
    return true;
-@@ -4958,6 +5204,208 @@
+@@ -4958,6 +5336,211 @@
    return NULL;
  }
  
@@ -527,7 +739,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +   otherwise 0.  */
 +
 +static HOST_WIDE_INT
-+xtensa_postinc_amount (rtx_insn *insn, rtx base)
++xtensa_postinc_amount (rtx_insn *insn, rtx base, machine_mode mode)
 +{
 +  rtx set = single_set (insn);
 +
@@ -537,13 +749,14 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +      && REGNO (XEXP (SET_SRC (set), 0)) == REGNO (base)
 +      && CONST_INT_P (XEXP (SET_SRC (set), 1))
 +      && INTVAL (XEXP (SET_SRC (set), 1)) != 0
-+      && xtensa_fpmem_offset_p (INTVAL (XEXP (SET_SRC (set), 1))))
++      && xtensa_fpmem_offset_mode_p (INTVAL (XEXP (SET_SRC (set), 1)), mode))
 +    return INTVAL (XEXP (SET_SRC (set), 1));
 +  return 0;
 +}
 +
 +/* Post-increment FP loads and stores, after register allocation and
-+   scheduling: an SFmode load or store of an FP register at [BASE],
++   scheduling: an SFmode or V2SFmode load or store of an FP register at
++   [BASE],
 +   followed later in the same block by BASE += K (K a valid offset, see
 +   xtensa_fpmem_offset_p) with nothing in between that uses or sets BASE,
 +   becomes LSIP/SSIP (AE_L32.IP/AE_S32.L.IP), and the add goes away.  */
@@ -570,7 +783,8 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +	else
 +	  continue;
 +	base = XEXP (mem, 0);
-+	if (GET_MODE (mem) != SFmode || !FP_REG_P (REGNO (fpreg))
++	if ((GET_MODE (mem) != SFmode && GET_MODE (mem) != V2SFmode)
++	    || !FP_REG_P (REGNO (fpreg))
 +	    || !REG_P (base) || !GP_REG_P (REGNO (base)))
 +	  continue;
 +
@@ -581,7 +795,8 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +	  {
 +	    if (!INSN_P (next))
 +	      continue;
-+	    if (NONJUMP_INSN_P (next) && (k = xtensa_postinc_amount (next, base)))
++	    if (NONJUMP_INSN_P (next)
++		&& (k = xtensa_postinc_amount (next, base, GET_MODE (mem))))
 +	      {
 +		add = next;
 +		break;
@@ -632,7 +847,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  /* Optimize LOOP.  */
  
  static bool
-@@ -4985,14 +5433,21 @@
+@@ -4985,14 +5568,21 @@
        return false;
      }
  
@@ -657,7 +872,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    if (loop->has_call || loop->has_asm)
      {
        if (dump_file)
-@@ -5157,6 +5612,9 @@
+@@ -5157,6 +5747,9 @@
       with old MDEP_REORGS that are not CFG based.  Recompute it now.  */
    compute_bb_for_insn ();
  
@@ -667,7 +882,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    df_analyze ();
  
    /* Doloop optimization.  */
-@@ -5180,6 +5638,18 @@
+@@ -5180,6 +5773,18 @@
  	call_used_regs[i] = !!(call_used_regs[i] & c_mask);
      }
  
@@ -776,7 +991,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.h b/gcc/config/xtensa/xtensa.h
 diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
 --- a/gcc/config/xtensa/xtensa.md
 +++ b/gcc/config/xtensa/xtensa.md
-@@ -41,6 +41,14 @@
+@@ -41,6 +41,19 @@
    UNSPEC_LSETUP_START
    UNSPEC_LSETUP_END
    UNSPEC_FRAME_BLOCKAGE
@@ -788,10 +1003,25 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
 +  UNSPEC_FP_ADDEXPM
 +  UNSPEC_FP_MADDN
 +  UNSPEC_FP_DIVN
++  UNSPEC_FP_ROUND
++  UNSPEC_FP_FLOOR
++  UNSPEC_FP_CEIL
++  UNSPEC_FP_TRUNC
++  UNSPEC_FP_RINT
  ])
  
  (define_c_enum "unspecv" [
-@@ -1177,7 +1185,9 @@
+@@ -68,6 +81,9 @@
+ ;; generated from one template.
+ (define_code_iterator any_minmax [smin umin smax umax])
+ 
++;; Single-precision min/max (HiFi4 Vector FPU).
++(define_code_iterator any_fminmax [smin smax])
++
+ ;; <minmax> expands to the opcode name for any_minmax operations.
+ (define_code_attr minmax [(smin "min") (umin "minu")
+ 			  (smax "max") (umax "maxu")])
+@@ -1177,7 +1193,9 @@
    "trunc.s\t%0, %1, 0"
    [(set_attr "type"	"fconv")
     (set_attr "mode"	"SF")
@@ -802,7 +1032,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  
  (define_insn "fixuns_truncsfsi2"
    [(set (match_operand:SI 0 "register_operand" "=a")
-@@ -1186,7 +1196,9 @@
+@@ -1186,7 +1204,9 @@
    "utrunc.s\t%0, %1, 0"
    [(set_attr "type"	"fconv")
     (set_attr "mode"	"SF")
@@ -813,7 +1043,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  
  (define_insn "floatsisf2"
    [(set (match_operand:SF 0 "register_operand" "=f")
-@@ -1195,7 +1207,9 @@
+@@ -1195,7 +1215,9 @@
    "float.s\t%0, %1, 0"
    [(set_attr "type"	"fconv")
     (set_attr "mode"	"SF")
@@ -824,7 +1054,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  
  (define_insn "floatunssisf2"
    [(set (match_operand:SF 0 "register_operand" "=f")
-@@ -1204,7 +1218,9 @@
+@@ -1204,7 +1226,9 @@
    "ufloat.s\t%0, %1, 0"
    [(set_attr "type"	"fconv")
     (set_attr "mode"	"SF")
@@ -835,7 +1065,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  
  
  ;; Data movement instructions.
-@@ -1435,6 +1451,22 @@
+@@ -1435,6 +1459,22 @@
  	(match_operand:SF 1 "general_operand" ""))]
    ""
  {
@@ -858,7 +1088,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
    if (!TARGET_CONST16 && !TARGET_AUTO_LITPOOLS && CONSTANT_P (operands[1]))
      operands[1] = force_const_mem (SFmode, operands[1]);
  
-@@ -1450,27 +1482,48 @@
+@@ -1450,27 +1490,48 @@
  })
  
  (define_insn "movsf_internal"
@@ -925,7 +1155,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
    [(set_attr "type"	"farith,fload,fstore,move,load,store,move,farith,farith,move,move,load,load,store")
     (set_attr "mode"	"SF")
     (set_attr "length"	"3,3,3,2,2,2,3,3,3,3,6,3,3,3")])
-@@ -1517,7 +1570,7 @@
+@@ -1517,7 +1578,7 @@
  {
    if (TARGET_SERIALIZE_VOLATILE && volatile_refs_p (PATTERN (insn)))
      output_asm_insn ("memw", operands);
@@ -934,7 +1164,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  }
    [(set_attr "type"	"fload")
     (set_attr "mode"	"SF")
-@@ -1533,7 +1586,7 @@
+@@ -1533,7 +1594,7 @@
  {
    if (TARGET_SERIALIZE_VOLATILE && volatile_refs_p (PATTERN (insn)))
      output_asm_insn ("memw", operands);
@@ -943,7 +1173,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  }
    [(set_attr "type"	"fstore")
     (set_attr "mode"	"SF")
-@@ -1558,6 +1611,177 @@
+@@ -1558,6 +1619,450 @@
    DONE;
  })
  
@@ -1118,10 +1348,283 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
 +  DONE;
 +})
 +
++;; Rounding to an integral float (HiFi4 Vector FPU), checked bit for bit
++;; against roundf/floorf/ceilf/truncf/rintf in the simulator (halfway
++;; cases, signed zeros, NaN, infinities, subnormals).  FIROUND.S, FIFLOOR.S,
++;; FICEIL.S and FITRUNC.S neither raise inexact nor use the rounding mode;
++;; FIRINT.S uses the rounding mode and raises inexact, as rint must (it is
++;; not nearbyint).
++
++(define_int_iterator FP_RINT [UNSPEC_FP_ROUND UNSPEC_FP_FLOOR UNSPEC_FP_CEIL
++			      UNSPEC_FP_TRUNC UNSPEC_FP_RINT])
++(define_int_attr fp_rint_name [(UNSPEC_FP_ROUND "round") (UNSPEC_FP_FLOOR "floor")
++			       (UNSPEC_FP_CEIL "ceil") (UNSPEC_FP_TRUNC "btrunc")
++			       (UNSPEC_FP_RINT "rint")])
++(define_int_attr fp_rint_insn [(UNSPEC_FP_ROUND "firound") (UNSPEC_FP_FLOOR "fifloor")
++			       (UNSPEC_FP_CEIL "ficeil") (UNSPEC_FP_TRUNC "fitrunc")
++			       (UNSPEC_FP_RINT "firint")])
++
++(define_insn "<fp_rint_name>sf2"
++  [(set (match_operand:SF 0 "register_operand" "=f")
++	(unspec:SF [(match_operand:SF 1 "register_operand" "f")] FP_RINT))]
++  "TARGET_HIFI_VFPU"
++  "<fp_rint_insn>.s\t%0, %1"
++  [(set_attr "type"	"farith")
++   (set_attr "mode"	"SF")
++   (set_attr "length"	"11")])
++
++;; MIN.S/MAX.S: a < b ? a : b and a > b ? a : b, so a NaN operand doesn't
++;; give fminf/fmaxf results; GCC uses smin/smax only when NaNs and signed
++;; zeros don't matter.
++
++(define_insn "<code>sf3"
++  [(set (match_operand:SF 0 "register_operand" "=f")
++	(any_fminmax:SF (match_operand:SF 1 "register_operand" "f")
++			(match_operand:SF 2 "register_operand" "f")))]
++  "TARGET_HIFI_VFPU"
++  "<minmax>.s\t%0, %1, %2"
++  [(set_attr "type"	"farith")
++   (set_attr "mode"	"SF")
++   (set_attr "length"	"11")])
++
++;; 2 x float vectors (V2SFmode) on the HiFi4 Vector FPU.  Each FP
++;; instruction works on both 32-bit halves of an AE_DR register.  Lane
++;; order, measured in the simulator: AE_L32X2.I puts element 0 (the lower
++;; address) in the high half H and element 1 in the low half L; scalar
++;; code (RFR, AE_S32.L.I) uses L.  AE_SEL16I d, a, b, imm: 0: H = a.L,
++;; L = b.H; 1: H = a.H, L = b.H; 3: H = a.L, L = b.L.  V2SFmode values are
++;; never in AR registers (see xtensa_hard_regno_mode_ok) and never
++;; reinterpreted as floats in a register (xtensa_can_change_mode_class).
++
++(define_expand "movv2sf"
++  [(set (match_operand:V2SF 0 "nonimmediate_operand")
++	(match_operand:V2SF 1 "general_operand"))]
++  "TARGET_HIFI_VFPU"
++{
++  if (GET_CODE (operands[1]) == CONST_VECTOR
++      && operands[1] != CONST0_RTX (V2SFmode))
++    {
++      rtx t = register_operand (operands[0], V2SFmode)
++	      ? operands[0] : gen_reg_rtx (V2SFmode);
++      xtensa_expand_v2sf_const (t, operands[1]);
++      if (t != operands[0])
++	emit_move_insn (operands[0], t);
++      DONE;
++    }
++  if (!register_operand (operands[0], V2SFmode)
++      && !register_operand (operands[1], V2SFmode))
++    operands[1] = force_reg (V2SFmode, operands[1]);
++})
++
++(define_insn "*movv2sf_internal"
++  [(set (match_operand:V2SF 0 "nonimmediate_operand" "=f,f,Q")
++	(match_operand:V2SF 1 "nonimmediate_operand" "f,Q,f"))]
++  "TARGET_HIFI_VFPU
++   && (register_operand (operands[0], V2SFmode)
++       || register_operand (operands[1], V2SFmode))"
++  "@
++   ae_mov\t%0, %1
++   %v1ae_l32x2.i\t%0, %1
++   %v0ae_s32x2.i\t%1, %0"
++  [(set_attr "type"	"farith,fload,fstore")
++   (set_attr "mode"	"SF")
++   (set_attr "length"	"3")])
++
++(define_insn "*movv2sf_zero"
++  [(set (match_operand:V2SF 0 "register_operand" "=f")
++	(match_operand:V2SF 1 "const0_operand" ""))]
++  "TARGET_HIFI_VFPU"
++  "const.s\t%0, 0"
++  [(set_attr "type"	"farith")
++   (set_attr "mode"	"SF")
++   (set_attr "length"	"3")])
++
++(define_insn "*l32x2ip"
++  [(set (match_operand:V2SF 0 "register_operand" "=f")
++	(mem:V2SF (match_operand:SI 1 "register_operand" "+a")))
++   (set (match_dup 1)
++	(plus:SI (match_dup 1)
++		 (match_operand:SI 2 "fpmem_v2sf_offset_operand" "i")))]
++  "TARGET_HIFI_VFPU"
++{
++  if (TARGET_SERIALIZE_VOLATILE && volatile_refs_p (PATTERN (insn)))
++    output_asm_insn ("memw", operands);
++  return "ae_l32x2.ip\t%0, %1, %2";
++}
++  [(set_attr "type"	"fload")
++   (set_attr "mode"	"SF")
++   (set_attr "length"	"3")])
++
++(define_insn "*s32x2ip"
++  [(set (mem:V2SF (match_operand:SI 0 "register_operand" "+a"))
++	(match_operand:V2SF 1 "register_operand" "f"))
++   (set (match_dup 0)
++	(plus:SI (match_dup 0)
++		 (match_operand:SI 2 "fpmem_v2sf_offset_operand" "i")))]
++  "TARGET_HIFI_VFPU"
++{
++  if (TARGET_SERIALIZE_VOLATILE && volatile_refs_p (PATTERN (insn)))
++    output_asm_insn ("memw", operands);
++  return "ae_s32x2.ip\t%1, %0, %2";
++}
++  [(set_attr "type"	"fstore")
++   (set_attr "mode"	"SF")
++   (set_attr "length"	"3")])
++
++(define_code_iterator v2sf_binop [plus minus mult smin smax])
++(define_code_attr v2sf_name [(plus "add") (minus "sub") (mult "mul")
++			     (smin "smin") (smax "smax")])
++(define_code_attr v2sf_insn [(plus "add") (minus "sub") (mult "mul")
++			     (smin "min") (smax "max")])
++(define_code_attr v2sf_len [(plus "3") (minus "3") (mult "3")
++			    (smin "11") (smax "11")])
++
++(define_insn "<v2sf_name>v2sf3"
++  [(set (match_operand:V2SF 0 "register_operand" "=f")
++	(v2sf_binop:V2SF (match_operand:V2SF 1 "register_operand" "f")
++			 (match_operand:V2SF 2 "register_operand" "f")))]
++  "TARGET_HIFI_VFPU"
++  "<v2sf_insn>.s\t%0, %1, %2"
++  [(set_attr "type"	"fmadd")
++   (set_attr "mode"	"SF")
++   (set_attr "length"	"<v2sf_len>")])
++
++(define_insn "fmav2sf4"
++  [(set (match_operand:V2SF 0 "register_operand" "=f")
++	(fma:V2SF (match_operand:V2SF 1 "register_operand" "f")
++		  (match_operand:V2SF 2 "register_operand" "f")
++		  (match_operand:V2SF 3 "register_operand" "0")))]
++  "TARGET_HIFI_VFPU"
++  "madd.s\t%0, %1, %2"
++  [(set_attr "type"	"fmadd")
++   (set_attr "mode"	"SF")
++   (set_attr "length"	"3")])
++
++(define_insn "fnmav2sf4"
++  [(set (match_operand:V2SF 0 "register_operand" "=f")
++	(fma:V2SF (neg:V2SF (match_operand:V2SF 1 "register_operand" "f"))
++		  (match_operand:V2SF 2 "register_operand" "f")
++		  (match_operand:V2SF 3 "register_operand" "0")))]
++  "TARGET_HIFI_VFPU"
++  "msub.s\t%0, %1, %2"
++  [(set_attr "type"	"fmadd")
++   (set_attr "mode"	"SF")
++   (set_attr "length"	"3")])
++
++(define_code_iterator v2sf_unop [neg abs])
++
++(define_insn "<code>v2sf2"
++  [(set (match_operand:V2SF 0 "register_operand" "=f")
++	(v2sf_unop:V2SF (match_operand:V2SF 1 "register_operand" "f")))]
++  "TARGET_HIFI_VFPU"
++  "<code>.s\t%0, %1"
++  [(set_attr "type"	"farith")
++   (set_attr "mode"	"SF")
++   (set_attr "length"	"3")])
++
++;; Lanes.  A float in an FP register is in L (scalar code uses L).
++
++(define_insn "*hifi_v2sf_concat"
++  [(set (match_operand:V2SF 0 "register_operand" "=f")
++	(vec_concat:V2SF (match_operand:SF 1 "register_operand" "f")
++			 (match_operand:SF 2 "register_operand" "f")))]
++  "TARGET_HIFI_VFPU"
++  "ae_sel16i\t%0, %1, %2, 3"
++  [(set_attr "type"	"farith")
++   (set_attr "mode"	"SF")
++   (set_attr "length"	"3")])
++
++(define_insn "vec_duplicatev2sf"
++  [(set (match_operand:V2SF 0 "register_operand" "=f")
++	(vec_duplicate:V2SF (match_operand:SF 1 "register_operand" "f")))]
++  "TARGET_HIFI_VFPU"
++  "ae_sel16i\t%0, %1, %1, 3"
++  [(set_attr "type"	"farith")
++   (set_attr "mode"	"SF")
++   (set_attr "length"	"3")])
++
++(define_expand "vec_initv2sfsf"
++  [(match_operand:V2SF 0 "register_operand")
++   (match_operand 1 "")]
++  "TARGET_HIFI_VFPU"
++{
++  rtx e0 = force_reg (SFmode, XVECEXP (operands[1], 0, 0));
++  rtx e1 = force_reg (SFmode, XVECEXP (operands[1], 0, 1));
++  emit_insn (gen_rtx_SET (operands[0], gen_rtx_VEC_CONCAT (V2SFmode, e0, e1)));
++  DONE;
++})
++
++(define_insn "*hifi_v2sf_extract"
++  [(set (match_operand:SF 0 "register_operand" "=f")
++	(vec_select:SF (match_operand:V2SF 1 "register_operand" "f")
++		       (parallel [(match_operand:SI 2 "const_0_to_1_operand" "")])))]
++  "TARGET_HIFI_VFPU"
++{
++  /* Element 1 is L, already the float; element 0 is H.  */
++  if (INTVAL (operands[2]) == 0)
++    return "ae_sel16i\t%0, %1, %1, 1";
++  return REGNO (operands[0]) == REGNO (operands[1]) ? "" : "ae_mov\t%0, %1";
++}
++  [(set_attr "type"	"farith")
++   (set_attr "mode"	"SF")
++   (set_attr "length"	"3")])
++
++(define_expand "vec_extractv2sfsf"
++  [(match_operand:SF 0 "register_operand")
++   (match_operand:V2SF 1 "register_operand")
++   (match_operand:SI 2 "const_0_to_1_operand")]
++  "TARGET_HIFI_VFPU"
++{
++  emit_insn (gen_rtx_SET (operands[0],
++	       gen_rtx_VEC_SELECT (SFmode, operands[1],
++				   gen_rtx_PARALLEL (VOIDmode,
++						     gen_rtvec (1, operands[2])))));
++  DONE;
++})
++
++;; Reductions: element 0 + element 1 (H + L), the result in L.
++(define_code_iterator v2sf_reduc [plus smin smax])
++(define_code_attr v2sf_reduc_name [(plus "plus") (smin "smin") (smax "smax")])
++(define_code_attr v2sf_reduc_insn [(plus "add") (smin "min") (smax "max")])
++
++(define_insn "*hifi_reduc_<v2sf_reduc_name>_v2sf"
++  [(set (match_operand:SF 0 "register_operand" "=f")
++	(v2sf_reduc:SF
++	  (vec_select:SF (match_operand:V2SF 1 "register_operand" "f")
++			 (parallel [(const_int 0)]))
++	  (vec_select:SF (match_dup 1) (parallel [(const_int 1)]))))
++   (clobber (match_scratch:V2SF 2 "=&f"))]
++  "TARGET_HIFI_VFPU"
++  "ae_sel16i\t%2, %1, %1, 1\n\t<v2sf_reduc_insn>.s\t%0, %2, %1"
++  [(set_attr "type"	"farith")
++   (set_attr "mode"	"SF")
++   (set_attr "length"	"14")])
++
++(define_expand "reduc_<v2sf_reduc_name>_scal_v2sf"
++  [(match_operand:SF 0 "register_operand")
++   (v2sf_reduc:SF (match_operand:V2SF 1 "register_operand"))]
++  "TARGET_HIFI_VFPU"
++{
++  rtx e0 = gen_rtx_VEC_SELECT (SFmode, operands[1],
++			       gen_rtx_PARALLEL (VOIDmode,
++						 gen_rtvec (1, const0_rtx)));
++  rtx e1 = gen_rtx_VEC_SELECT (SFmode, operands[1],
++			       gen_rtx_PARALLEL (VOIDmode,
++						 gen_rtvec (1, const1_rtx)));
++  emit_insn (gen_rtx_PARALLEL
++	     (VOIDmode,
++	      gen_rtvec (2,
++			 gen_rtx_SET (operands[0],
++				      gen_rtx_fmt_ee (<CODE>, SFmode, e0, e1)),
++			 gen_rtx_CLOBBER (VOIDmode,
++					  gen_rtx_SCRATCH (V2SFmode)))));
++  DONE;
++})
++
  ;; 64-bit floating point moves
  
  (define_expand "movdf"
-@@ -2308,6 +2532,24 @@
+@@ -2308,6 +2813,24 @@
     (set_attr "mode"	"none")
     (set_attr "length"	"3")])
  
@@ -1146,7 +1649,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  (define_insn "zero_cost_loop_end"
    [(set (pc)
  	(if_then_else (ne (match_operand:SI 2 "nonimmediate_operand" "0,0")
-@@ -2648,7 +2890,7 @@
+@@ -2648,7 +3171,7 @@
  })
  
  (define_insn "call_value_internal"
@@ -1155,7 +1658,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  	(call (mem (match_operand:SI 1 "call_insn_operand" "nir"))
  	      (match_operand 2 "" "i")))]
    "!SIBLING_CALL_P (insn)"
-@@ -2690,7 +2932,7 @@
+@@ -2690,7 +3213,7 @@
  })
  
  (define_insn "sibcall_value_internal"
@@ -1164,10 +1667,20 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  	(call (mem:SI (match_operand:SI 1 "call_insn_operand" "nic"))
  	      (match_operand 2 "" "i")))]
    "!TARGET_WINDOWED_ABI && SIBLING_CALL_P (insn)"
+diff -ruN a/gcc/config/xtensa/xtensa-modes.def b/gcc/config/xtensa/xtensa-modes.def
+--- a/gcc/config/xtensa/xtensa-modes.def
++++ b/gcc/config/xtensa/xtensa-modes.def
+@@ -0,0 +1,6 @@
++/* Extra machine modes for Xtensa.
++   SPDX-FileCopyrightText: 2026 ea5jqp
++   SPDX-License-Identifier: GPL-3.0-or-later  */
++
++/* 2 x float in an AE_DR register (HiFi4 Vector FPU): V2SFmode.  */
++VECTOR_MODE (FLOAT, SF, 2);
 diff -ruN a/gcc/config/xtensa/xtensa-protos.h b/gcc/config/xtensa/xtensa-protos.h
 --- a/gcc/config/xtensa/xtensa-protos.h
 +++ b/gcc/config/xtensa/xtensa-protos.h
-@@ -61,9 +61,13 @@
+@@ -61,9 +61,14 @@
  extern bool xtensa_split1_finished_p (void);
  extern void xtensa_split_DI_reg_imm (rtx *);
  extern bool xtensa_match_CLAMPS_imms_p (rtx, rtx);
@@ -1175,6 +1688,7 @@ diff -ruN a/gcc/config/xtensa/xtensa-protos.h b/gcc/config/xtensa/xtensa-protos.
 +extern int xtensa_const_s_imm (rtx);
 +extern rtx xtensa_sf_pool_address (rtx);
 +extern void xtensa_expand_sqrtsf (rtx, rtx);
++extern void xtensa_expand_v2sf_const (rtx, rtx);
  
  #ifdef TREE_CODE
 -extern void init_cumulative_args (CUMULATIVE_ARGS *, int);
@@ -1182,11 +1696,12 @@ diff -ruN a/gcc/config/xtensa/xtensa-protos.h b/gcc/config/xtensa/xtensa-protos.
  #endif /* TREE_CODE */
  
  extern void print_operand (FILE *, rtx, int);
-@@ -75,6 +79,8 @@
+@@ -75,6 +80,9 @@
  
  extern void xtensa_setup_frame_addresses (void);
  extern int xtensa_debugger_regno (int);
 +extern bool xtensa_fpmem_offset_p (HOST_WIDE_INT);
++extern bool xtensa_fpmem_offset_mode_p (HOST_WIDE_INT, machine_mode);
 +extern long xtensa_const_s_bits (int);
  extern long compute_frame_size (poly_int64);
  extern bool xtensa_use_return_instruction_p (void);

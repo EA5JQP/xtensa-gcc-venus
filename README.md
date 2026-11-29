@@ -42,12 +42,19 @@ Floating point:
   `-fno-math-errno` is given: inlining with the errno check is size-gated in GCC.
 - GCC contracts `a * b + c` into `madd.s` (`-ffp-contract=fast`, GCC's default for
   GNU C); xt-clang doesn't. Use `-ffp-contract=off` for identical results.
+- Float loops are vectorized 2-wide (2 floats per AE_DR register) at `-O3`, and the
+  cheap cases at `-O2`. Measured in the simulator (cycles per element, vectorized
+  vs scalar): add, multiply, axpy 3.6 vs 7.1. Reductions (dot product, max) need
+  `-ffast-math` (dot 2.1 vs 4.1); with strict C semantics they stay scalar. Arrays
+  must be 8-byte aligned for the vector loop (GCC checks at run time otherwise).
+  `float __attribute__((vector_size(8)))` values are passed and returned in memory,
+  as with xt-clang.
 
 Limits:
 
-- No HiFi4 intrinsics in C, and no vectorization for the HiFi4 SIMD. The assembler
-  knows the HiFi4 and FLIX instructions, so such code can be written in assembly
-  (or use `hwfp`, below).
+- No HiFi4 intrinsics in C, no FLIX bundling and no integer vectors. The
+  assembler knows the HiFi4 and FLIX instructions, so such code can be written
+  in assembly (or use `hwfp`, below).
 - Windowed ABI.
 
 ## hwfp
@@ -78,6 +85,11 @@ needs a container image with Cadence's tools for the core (xt-clang, xt-run;
   (specials included). Results must be bit-identical to xt-clang's build, and
   division and square root correctly rounded.
 
+`tests/vect/run.sh .` checks the vectorized float loops (add, multiply, axpy, dot,
+max, FIR) against scalar builds in the same simulator: lengths 0 to 37,
+misaligned arrays, bit-exact with `-ffp-contract=off`; it prints cycles per element.
+It uses the build tree's compiler and the image of `tests/gcc-testsuite`.
+
 `tests/gcc-testsuite/` runs GCC's C testsuite (c-torture, ieee, builtins,
 gcc.dg, gcc.dg/torture, gcc.target/xtensa) in the same simulator, in parallel:
 
@@ -91,7 +103,9 @@ for xt-run, and `sim-rt.c` for the system calls. Programs that run longer than
 4 minutes in the cycle-accurate model get re-run in xt-run's turbo mode.
 
 Results (GCC 14.2, this patch): 88,571 expected passes, 118 unexpected
-failures, 381 unresolved. What's left: warning and dump-scan tests that
+failures, 381 unresolved. With xtensa listed as vectorizing floats in
+`target-supports.exp` (not part of this repository), `gcc.dg/vect` runs 572
+vectorized programs with no failures. What's left: warning and dump-scan tests that
 expect other targets' optimizations (`uninit-*`, `visibility-d`, ...);
 `printf` float/`long long` formats (newlib, above); `a < b || a > b` raises
 no FE_INVALID on NaN (`pr91323`; upstream GCC emits LTGT as a quiet
