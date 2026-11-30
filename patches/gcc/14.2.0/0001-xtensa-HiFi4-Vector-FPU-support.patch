@@ -36,6 +36,12 @@ scalar, where lane extracts make them slower.  Vectors are passed and
 returned in memory, as Cadence's compiler does.  Also roundf, floorf,
 ceilf, truncf and rintf (FIROUND.S ...) and MIN.S/MAX.S.
 
+Unaligned vectors (4-byte aligned floats): movmisalignv2sf as two 32-bit
+accesses, and in zero-overhead loops a late pass turns the loads into
+HiFi4's streaming aligning loads (AE_LA64.PP before the loop, one
+AE_LA32X2.IP per vector).  Without -funroll-loops (unrolled loops aren't
+zero-overhead loops) the vectorizer then needs no aligned arrays.
+
 SPDX-FileCopyrightText: 2026 ea5jqp
 SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -98,7 +104,7 @@ diff -ruN a/gcc/config/xtensa/predicates.md b/gcc/config/xtensa/predicates.md
 diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 --- a/gcc/config/xtensa/xtensa.cc
 +++ b/gcc/config/xtensa/xtensa.cc
-@@ -144,6 +144,16 @@
+@@ -144,6 +144,18 @@
  static rtx xtensa_function_value (const_tree, const_tree, bool);
  static rtx xtensa_libcall_value (machine_mode, const_rtx);
  static bool xtensa_function_value_regno_p (const unsigned int);
@@ -112,10 +118,12 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +				      const function_arg_info &);
 +static int xtensa_builtin_vectorization_cost (enum vect_cost_for_stmt,
 +					      tree, int);
++static bool xtensa_support_vector_misalignment (machine_mode, const_tree,
++						int, bool);
  static unsigned int xtensa_function_arg_boundary (machine_mode,
  						  const_tree);
  static void xtensa_init_builtins (void);
-@@ -243,7 +253,7 @@
+@@ -243,7 +255,7 @@
  #define TARGET_FUNCTION_VALUE_REGNO_P xtensa_function_value_regno_p
  
  #undef TARGET_SPLIT_COMPLEX_ARG
@@ -124,7 +132,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  #undef TARGET_MUST_PASS_IN_STACK
  #define TARGET_MUST_PASS_IN_STACK must_pass_in_stack_var_size
  #undef TARGET_FUNCTION_ARG_ADVANCE
-@@ -303,6 +313,18 @@
+@@ -303,6 +315,21 @@
  #undef TARGET_ASM_OUTPUT_ADDR_CONST_EXTRA
  #define TARGET_ASM_OUTPUT_ADDR_CONST_EXTRA xtensa_output_addr_const_extra
  
@@ -139,11 +147,14 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +#undef TARGET_VECTORIZE_BUILTIN_VECTORIZATION_COST
 +#define TARGET_VECTORIZE_BUILTIN_VECTORIZATION_COST \
 +  xtensa_builtin_vectorization_cost
++#undef TARGET_VECTORIZE_SUPPORT_VECTOR_MISALIGNMENT
++#define TARGET_VECTORIZE_SUPPORT_VECTOR_MISALIGNMENT \
++  xtensa_support_vector_misalignment
 +
  #undef TARGET_LEGITIMATE_CONSTANT_P
  #define TARGET_LEGITIMATE_CONSTANT_P xtensa_legitimate_constant_p
  
-@@ -673,6 +695,193 @@
+@@ -673,6 +700,193 @@
  }
  
  
@@ -337,7 +348,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  /* Make normal rtx_code into something we can index from an array.  */
  
  static enum internal_test
-@@ -2681,8 +2890,11 @@
+@@ -2681,8 +2895,11 @@
  /* Implement TARGET_CANNOT_FORCE_CONST_MEM.  */
  
  static bool
@@ -350,7 +361,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    return xtensa_tls_referenced_p (x);
  }
  
-@@ -2729,10 +2941,61 @@
+@@ -2729,10 +2946,61 @@
  /* Initialize CUMULATIVE_ARGS for a function.  */
  
  void
@@ -413,7 +424,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  }
  
  
-@@ -2742,10 +3005,21 @@
+@@ -2742,10 +3010,21 @@
  xtensa_function_arg_advance (cumulative_args_t cum,
  			     const function_arg_info &arg)
  {
@@ -437,7 +448,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    max = MAX_ARGS_IN_REGISTERS;
  
    words = ((arg.promoted_size_in_bytes () + UNITS_PER_WORD - 1)
-@@ -2769,10 +3043,18 @@
+@@ -2769,10 +3048,18 @@
  		       bool incoming_p)
  {
    CUMULATIVE_ARGS *cum = get_cumulative_args (cum_v);
@@ -457,7 +468,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    arg_words = &cum->arg_words;
    regbase = (incoming_p ? GP_ARG_FIRST : GP_OUTGOING_ARG_FIRST);
    max = MAX_ARGS_IN_REGISTERS;
-@@ -2879,9 +3161,17 @@
+@@ -2879,9 +3166,17 @@
  	    temp = (TARGET_MAC16
  		    && (mclass == MODE_INT) && (size <= UNITS_PER_WORD));
  	  else if (GP_REG_P (regno))
@@ -477,7 +488,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  	  else if (BR_REG_P (regno))
  	    temp = (TARGET_BOOLEANS && (mode == CCmode));
  	  else
-@@ -2927,6 +3217,9 @@
+@@ -2927,6 +3222,9 @@
  static unsigned int
  xtensa_hard_regno_nregs (unsigned int regno, machine_mode mode)
  {
@@ -487,7 +498,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    if (FP_REG_P (regno))
      return CEIL (GET_MODE_SIZE (mode), UNITS_PER_FPREG);
    return CEIL (GET_MODE_SIZE (mode), UNITS_PER_WORD);
-@@ -4002,7 +4295,10 @@
+@@ -4002,7 +4300,10 @@
      type = build_pointer_type (type);
  
    /* Handle complex values as separate real and imaginary parts.  */
@@ -499,7 +510,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
      {
        tree real_part, imag_part;
  
-@@ -4718,6 +5014,9 @@
+@@ -4718,6 +5019,9 @@
  static bool
  xtensa_return_in_memory (const_tree type, const_tree fntype ATTRIBUTE_UNUSED)
  {
@@ -509,7 +520,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    return ((unsigned HOST_WIDE_INT) int_size_in_bytes (type)
  	  > (unsigned) (GP_RETURN_LAST - GP_RETURN_FIRST + 1) * UNITS_PER_WORD);
  }
-@@ -4728,6 +5027,10 @@
+@@ -4728,6 +5032,10 @@
  xtensa_function_value (const_tree valtype, const_tree func ATTRIBUTE_UNUSED,
  		       bool outgoing)
  {
@@ -520,7 +531,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    return gen_rtx_REG ((INTEGRAL_TYPE_P (valtype)
  		       && TYPE_PRECISION (valtype) < BITS_PER_WORD)
  		      ? SImode : TYPE_MODE (valtype),
-@@ -4739,6 +5042,9 @@
+@@ -4739,6 +5047,9 @@
  static rtx
  xtensa_libcall_value (machine_mode mode, const_rtx fun ATTRIBUTE_UNUSED)
  {
@@ -530,7 +541,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    return gen_rtx_REG ((GET_MODE_CLASS (mode) == MODE_INT
  		       && GET_MODE_SIZE (mode) < UNITS_PER_WORD)
  		      ? SImode : mode, GP_RETURN_FIRST);
-@@ -4749,6 +5055,8 @@
+@@ -4749,6 +5060,8 @@
  static bool
  xtensa_function_value_regno_p (const unsigned int regno)
  {
@@ -539,7 +550,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    return IN_RANGE (regno, GP_RETURN_FIRST, GP_RETURN_LAST);
  }
  
-@@ -4922,6 +5230,9 @@
+@@ -4922,6 +5235,9 @@
  static bool
  xtensa_legitimate_constant_p (machine_mode mode ATTRIBUTE_UNUSED, rtx x)
  {
@@ -549,7 +560,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    if (CONST_INT_P (x))
      return TARGET_AUTO_LITPOOLS || TARGET_CONST16
  	   || xtensa_simm12b (INTVAL (x));
-@@ -4929,15 +5240,82 @@
+@@ -4929,15 +5245,103 @@
    return !xtensa_tls_referenced_p (x);
  }
  
@@ -588,8 +599,12 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +   the HiFi4 Vector FPU.  Taking a lane out (vec_to_scalar) or moving lanes
 +   (vec_perm, vec_construct) is AE_SEL16I plus usually a move: 2.  That makes
 +   in-order (fold-left) reductions, a lane extract and a scalar add per
-+   element, cost more than the scalar loop, as they run.  There are no
-+   unaligned AE_L32X2/AE_S32X2: the vectorizer must peel or version.  */
++   element, cost more than the scalar loop, as they run.  An unaligned
++   vector store (movmisalignv2sf) is a lane move and two 32-bit stores: 3.
++   An unaligned load in a loop becomes one streaming AE_LA32X2.IP
++   (xtensa_fp_la_streams), but with a cycle more latency than an aligned
++   AE_L32X2: 2, so that the vectorizer still aligns a pointer when it can
++   by peeling.  */
 +
 +static int
 +xtensa_builtin_vectorization_cost (enum vect_cost_for_stmt type_of_cost,
@@ -602,12 +617,29 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +    case vec_construct:
 +      return 2;
 +    case unaligned_load:
++      return 2;
 +    case unaligned_store:
-+      return 100;
++      return 3;
 +    default:
 +      return default_builtin_vectorization_cost (type_of_cost, vectype,
 +						 misalign);
 +    }
++}
++
++/* Implement TARGET_VECTORIZE_SUPPORT_VECTOR_MISALIGNMENT.  Unaligned
++   vectors are worth it as streaming loads (xtensa_fp_la_streams), which
++   need a zero-overhead loop; unrolled loops aren't, so with -funroll-loops
++   the vectorizer versions for alignment instead, as without
++   movmisalignv2sf.  */
++
++static bool
++xtensa_support_vector_misalignment (machine_mode mode, const_tree type,
++				    int misalignment, bool is_packed)
++{
++  if (flag_unroll_loops)
++    return false;
++  return default_builtin_support_vector_misalignment (mode, type,
++						      misalignment, is_packed);
 +}
 +
 +/* Implement TARGET_PASS_BY_REFERENCE: 2 x float vectors, as Cadence's
@@ -635,7 +667,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
      return false;
  
    return true;
-@@ -4958,6 +5336,211 @@
+@@ -4958,6 +5362,211 @@
    return NULL;
  }
  
@@ -847,7 +879,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  /* Optimize LOOP.  */
  
  static bool
-@@ -4985,14 +5568,21 @@
+@@ -4985,14 +5594,21 @@
        return false;
      }
  
@@ -872,17 +904,267 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    if (loop->has_call || loop->has_asm)
      {
        if (dump_file)
-@@ -5157,6 +5747,9 @@
-      with old MDEP_REORGS that are not CFG based.  Recompute it now.  */
-   compute_bb_for_insn ();
+@@ -5148,6 +5764,241 @@
+     reorg_loops (false, &xtensa_doloop_hooks);
+ }
  
-+  if (optimize && TARGET_HARD_FLOAT && TARGET_HARD_FLOAT_POSTINC)
-+    xtensa_fp_postinc ();
++/* If INSN is "DST = [BASE + OFF]" with DST an FP register, SFmode, not
++   volatile, BASE an address register: return DST and set *BASE, *OFF.  */
 +
-   df_analyze ();
++static rtx
++xtensa_la_load (rtx_insn *insn, rtx *base, HOST_WIDE_INT *off)
++{
++  rtx set = NONJUMP_INSN_P (insn) ? single_set (insn) : NULL_RTX;
++  rtx mem, addr;
++
++  if (!set || GET_CODE (PATTERN (insn)) != SET
++      || !REG_P (SET_DEST (set)) || !FP_REG_P (REGNO (SET_DEST (set)))
++      || !MEM_P (mem = SET_SRC (set)) || GET_MODE (mem) != SFmode
++      || MEM_VOLATILE_P (mem))
++    return NULL_RTX;
++  addr = XEXP (mem, 0);
++  *off = 0;
++  if (GET_CODE (addr) == PLUS && CONST_INT_P (XEXP (addr, 1)))
++    *off = INTVAL (XEXP (addr, 1)), addr = XEXP (addr, 0);
++  if (!REG_P (addr) || !GP_REG_P (REGNO (addr)))
++    return NULL_RTX;
++  *base = addr;
++  return SET_DEST (set);
++}
++
++/* A vector V = {E0, E1} built from two loads, [P + 8K] and [P + 8K + 4].  */
++
++struct xtensa_la_pair
++{
++  rtx_insn *vec, *ld0, *ld1, *last;
++  rtx v, e0, e1, p;
++  HOST_WIDE_INT k;
++};
++
++/* Streaming unaligned vector loads, after the zero-overhead loops are made.
++   movmisalignv2sf loads a 2 x float vector that may be only 4-byte aligned
++   as two floats and a lane move.  In a zero-overhead loop whose body is one
++   block, the vectors loaded so from one pointer P, at P, P + 8, ...,
++   P + 8 (N - 1) in that order, with P += 8 N and no other use of P, become
++   N AE_LA32X2.IP V, Un, P: one instruction each at any alignment, with
++   AE_LA64.PP Un, P before the loop.  Up to 4 streams per loop (alignment
++   registers u0..u3).  Within a loop without calls nothing else uses them;
++   between threads XOS saves them with the rest of the coprocessor.  */
++
++static void
++xtensa_fp_la_streams (void)
++{
++  rtx_insn *start, *insn, *end;
++
++  for (start = get_insns (); start; start = NEXT_INSN (start))
++    {
++      int code, streams = 0;
++      basic_block bb = NULL;
++      auto_vec<xtensa_la_pair> pairs;
++
++      if (!INSN_P (start))
++	continue;
++      code = recog_memoized (start);
++      if (code != CODE_FOR_zero_cost_loop_start
++	  && code != CODE_FOR_zero_cost_loop_start_nez)
++	continue;
++
++      /* The body: one block up to the loop end, no jumps or calls.  */
++      for (end = NEXT_INSN (start); end; end = NEXT_INSN (end))
++	{
++	  if (NOTE_P (end) || DEBUG_INSN_P (end))
++	    continue;
++	  if (LABEL_P (end))
++	    {
++	      if (bb)
++		break;
++	      continue;
++	    }
++	  if (!bb)
++	    bb = BLOCK_FOR_INSN (end);
++	  if (BLOCK_FOR_INSN (end) != bb || JUMP_P (end) || CALL_P (end))
++	    break;
++	}
++      if (!end || !JUMP_P (end) || !bb
++	  || (recog_memoized (end) != CODE_FOR_zero_cost_loop_end
++	      && recog_memoized (end) != CODE_FOR_loop_end))
++	continue;
++
++      /* The candidate vectors.  */
++      for (insn = BB_HEAD (bb); insn != end; insn = NEXT_INSN (insn))
++	{
++	  rtx set = NONJUMP_INSN_P (insn) ? single_set (insn) : NULL_RTX;
++	  rtx src, p0, p1;
++	  HOST_WIDE_INT o0, o1;
++	  xtensa_la_pair pr;
++	  rtx_insn *i;
++
++	  if (!set || GET_CODE (PATTERN (insn)) != SET
++	      || GET_CODE (src = SET_SRC (set)) != VEC_CONCAT
++	      || GET_MODE (src) != V2SFmode
++	      || !REG_P (XEXP (src, 0)) || !REG_P (XEXP (src, 1))
++	      || REGNO (XEXP (src, 0)) == REGNO (XEXP (src, 1)))
++	    continue;
++	  pr.vec = insn;
++	  pr.v = SET_DEST (set);
++	  pr.e0 = XEXP (src, 0);
++	  pr.e1 = XEXP (src, 1);
++	  pr.ld0 = pr.ld1 = NULL;
++	  /* The last sets of E0 and E1 before it must be the loads.  */
++	  for (i = PREV_INSN (insn); i && BLOCK_FOR_INSN (i) == bb;
++	       i = PREV_INSN (i))
++	    {
++	      if (!INSN_P (i))
++		continue;
++	      if (!pr.ld0 && reg_set_p (pr.e0, i))
++		pr.ld0 = i;
++	      if (!pr.ld1 && reg_set_p (pr.e1, i))
++		pr.ld1 = i;
++	      if (pr.ld0 && pr.ld1)
++		break;
++	    }
++	  if (!pr.ld0 || !pr.ld1
++	      || xtensa_la_load (pr.ld0, &p0, &o0) != pr.e0
++	      || xtensa_la_load (pr.ld1, &p1, &o1) != pr.e1
++	      || REGNO (p0) != REGNO (p1) || o1 != o0 + 4 || (o0 & 7))
++	    continue;
++	  pr.p = p0;
++	  pr.k = o0 / 8;
++	  pr.last = DF_INSN_LUID (pr.ld0) > DF_INSN_LUID (pr.ld1)
++		    ? pr.ld0 : pr.ld1;
++	  pairs.safe_push (pr);
++	}
++
++      /* One stream per pointer.  */
++      for (unsigned a = 0; a < pairs.length () && streams < 4; a++)
++	{
++	  rtx p = pairs[a].p, set;
++	  rtx_insn *i, *add = NULL;
++	  auto_vec<unsigned> mine;
++	  bool ok = true;
++	  HOST_WIDE_INT n;
++
++	  if (!p)
++	    continue;
++	  for (unsigned b = a; b < pairs.length (); b++)
++	    if (pairs[b].p && REGNO (pairs[b].p) == REGNO (p))
++	      mine.safe_push (b);
++	  n = mine.length ();
++	  /* K = 0 .. N-1 in program order (of the later load).  */
++	  for (unsigned j = 0; j < mine.length () && ok; j++)
++	    if (pairs[mine[j]].k != (HOST_WIDE_INT) j
++		|| (j && DF_INSN_LUID (pairs[mine[j]].last)
++			 <= DF_INSN_LUID (pairs[mine[j - 1]].last)))
++	      ok = false;
++
++	  /* P: only the loads and one P += 8N after all of them.  */
++	  for (i = BB_HEAD (bb); i != end && ok; i = NEXT_INSN (i))
++	    {
++	      bool load = false;
++	      if (!INSN_P (i) || !reg_overlap_mentioned_p (p, PATTERN (i)))
++		continue;
++	      for (unsigned j = 0; j < mine.length (); j++)
++		if (i == pairs[mine[j]].ld0 || i == pairs[mine[j]].ld1)
++		  load = true;
++	      if (load)
++		continue;
++	      set = NONJUMP_INSN_P (i) ? single_set (i) : NULL_RTX;
++	      if (!add && set && GET_CODE (PATTERN (i)) == SET
++		  && rtx_equal_p (SET_DEST (set), p)
++		  && GET_CODE (SET_SRC (set)) == PLUS
++		  && rtx_equal_p (XEXP (SET_SRC (set), 0), p)
++		  && CONST_INT_P (XEXP (SET_SRC (set), 1))
++		  && INTVAL (XEXP (SET_SRC (set), 1)) == 8 * n
++		  && DF_INSN_LUID (i)
++		     > DF_INSN_LUID (pairs[mine[n - 1]].last))
++		add = i;
++	      else
++		ok = false;
++	    }
++	  if (!add)
++	    ok = false;
++
++	  /* Each E0, E1: nothing else between its load and the vector, and
++	     before the load or after the vector nothing reads it (a loop-
++	     carried value) unless the register is V's.  V: nothing between
++	     the later load, where it is now set, and the vector.  */
++	  for (unsigned j = 0; j < mine.length () && ok; j++)
++	    {
++	      xtensa_la_pair &pr = pairs[mine[j]];
++	      if (reg_overlap_mentioned_p (pr.v, p)
++		  || (REGNO (pr.e0) != REGNO (pr.v)
++		      && REGNO_REG_SET_P (df_get_live_out (bb), REGNO (pr.e0)))
++		  || (REGNO (pr.e1) != REGNO (pr.v)
++		      && REGNO_REG_SET_P (df_get_live_out (bb), REGNO (pr.e1))))
++		ok = false;
++	      for (i = BB_HEAD (bb); i != end && ok; i = NEXT_INSN (i))
++		{
++		  int l;
++		  if (!INSN_P (i) || i == pr.ld0 || i == pr.ld1 || i == pr.vec)
++		    continue;
++		  l = DF_INSN_LUID (i);
++		  for (int k = 0; k < 2; k++)
++		    {
++		      rtx e = k ? pr.e1 : pr.e0;
++		      rtx_insn *ld = k ? pr.ld1 : pr.ld0;
++		      bool between = l > DF_INSN_LUID (ld)
++				     && l < DF_INSN_LUID (pr.vec);
++		      if (reg_overlap_mentioned_p (e, PATTERN (i))
++			  && (between || REGNO (e) != REGNO (pr.v)))
++			ok = false;
++		    }
++		  if (l > DF_INSN_LUID (pr.last) && l < DF_INSN_LUID (pr.vec)
++		      && reg_overlap_mentioned_p (pr.v, PATTERN (i)))
++		    ok = false;
++		}
++	    }
++
++	  for (unsigned j = 0; j < mine.length (); j++)
++	    pairs[mine[j]].p = NULL_RTX;	/* done with this pointer */
++	  if (!ok)
++	    continue;
++
++	  emit_insn_before (gen_hifi_la_prime (p, GEN_INT (streams)), start);
++	  for (unsigned j = 0; j < mine.length (); j++)
++	    {
++	      xtensa_la_pair &pr = pairs[mine[j]];
++	      emit_insn_after (gen_hifi_la32x2_ip (pr.v, p, GEN_INT (streams)),
++			       pr.last);
++	      delete_insn (pr.ld0);
++	      delete_insn (pr.ld1);
++	      delete_insn (pr.vec);
++	    }
++	  delete_insn (add);
++	  if (dump_file)
++	    fprintf (dump_file, ";; streaming loads u%d (%d) in loop at insn %d\n",
++		     streams, (int) n, INSN_UID (start));
++	  streams++;
++	}
++    }
++}
++
+ /* Implement the TARGET_MACHINE_DEPENDENT_REORG pass.  */
+ 
+ static void
+@@ -5161,6 +6012,17 @@
  
    /* Doloop optimization.  */
-@@ -5180,6 +5773,18 @@
+   xtensa_reorg_loops ();
++
++  /* Before the post-increments, which could take one of the loads.  */
++  if (optimize && TARGET_HIFI_VFPU)
++    {
++      compute_bb_for_insn ();
++      df_analyze ();
++      xtensa_fp_la_streams ();
++    }
++
++  if (optimize && TARGET_HARD_FLOAT && TARGET_HARD_FLOAT_POSTINC)
++    xtensa_fp_postinc ();
+ }
+ 
+ /* Update register usage after having seen the compiler flags.  */
+@@ -5180,6 +6042,18 @@
  	call_used_regs[i] = !!(call_used_regs[i] & c_mask);
      }
  
@@ -1011,7 +1293,16 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  ])
  
  (define_c_enum "unspecv" [
-@@ -68,6 +81,9 @@
+@@ -51,6 +64,8 @@
+   UNSPECV_EH_RETURN
+   UNSPECV_SET_TP
+   UNSPECV_BLOCKAGE
++  UNSPECV_LA_PRIME
++  UNSPECV_LA32X2
+ ])
+ 
+ ;; This code iterator allows signed and unsigned widening multiplications
+@@ -68,6 +83,9 @@
  ;; generated from one template.
  (define_code_iterator any_minmax [smin umin smax umax])
  
@@ -1021,7 +1312,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  ;; <minmax> expands to the opcode name for any_minmax operations.
  (define_code_attr minmax [(smin "min") (umin "minu")
  			  (smax "max") (umax "maxu")])
-@@ -1177,7 +1193,9 @@
+@@ -1177,7 +1195,9 @@
    "trunc.s\t%0, %1, 0"
    [(set_attr "type"	"fconv")
     (set_attr "mode"	"SF")
@@ -1032,7 +1323,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  
  (define_insn "fixuns_truncsfsi2"
    [(set (match_operand:SI 0 "register_operand" "=a")
-@@ -1186,7 +1204,9 @@
+@@ -1186,7 +1206,9 @@
    "utrunc.s\t%0, %1, 0"
    [(set_attr "type"	"fconv")
     (set_attr "mode"	"SF")
@@ -1043,7 +1334,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  
  (define_insn "floatsisf2"
    [(set (match_operand:SF 0 "register_operand" "=f")
-@@ -1195,7 +1215,9 @@
+@@ -1195,7 +1217,9 @@
    "float.s\t%0, %1, 0"
    [(set_attr "type"	"fconv")
     (set_attr "mode"	"SF")
@@ -1054,7 +1345,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  
  (define_insn "floatunssisf2"
    [(set (match_operand:SF 0 "register_operand" "=f")
-@@ -1204,7 +1226,9 @@
+@@ -1204,7 +1228,9 @@
    "ufloat.s\t%0, %1, 0"
    [(set_attr "type"	"fconv")
     (set_attr "mode"	"SF")
@@ -1065,7 +1356,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  
  
  ;; Data movement instructions.
-@@ -1435,6 +1459,22 @@
+@@ -1435,6 +1461,22 @@
  	(match_operand:SF 1 "general_operand" ""))]
    ""
  {
@@ -1088,7 +1379,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
    if (!TARGET_CONST16 && !TARGET_AUTO_LITPOOLS && CONSTANT_P (operands[1]))
      operands[1] = force_const_mem (SFmode, operands[1]);
  
-@@ -1450,27 +1490,48 @@
+@@ -1450,27 +1492,48 @@
  })
  
  (define_insn "movsf_internal"
@@ -1155,7 +1446,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
    [(set_attr "type"	"farith,fload,fstore,move,load,store,move,farith,farith,move,move,load,load,store")
     (set_attr "mode"	"SF")
     (set_attr "length"	"3,3,3,2,2,2,3,3,3,3,6,3,3,3")])
-@@ -1517,7 +1578,7 @@
+@@ -1517,7 +1580,7 @@
  {
    if (TARGET_SERIALIZE_VOLATILE && volatile_refs_p (PATTERN (insn)))
      output_asm_insn ("memw", operands);
@@ -1164,7 +1455,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  }
    [(set_attr "type"	"fload")
     (set_attr "mode"	"SF")
-@@ -1533,7 +1594,7 @@
+@@ -1533,7 +1596,7 @@
  {
    if (TARGET_SERIALIZE_VOLATILE && volatile_refs_p (PATTERN (insn)))
      output_asm_insn ("memw", operands);
@@ -1173,7 +1464,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  }
    [(set_attr "type"	"fstore")
     (set_attr "mode"	"SF")
-@@ -1558,6 +1619,450 @@
+@@ -1558,6 +1621,513 @@
    DONE;
  })
  
@@ -1582,6 +1873,69 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
 +  DONE;
 +})
 +
++;; Unaligned vectors (4-byte aligned floats): two 32-bit accesses and a
++;; lane move.  The vectorizer uses this for arrays whose alignment it can't
++;; fix by peeling (two arrays offset from each other, as in a FIR filter).
++
++(define_expand "movmisalignv2sf"
++  [(set (match_operand:V2SF 0 "nonimmediate_operand")
++	(match_operand:V2SF 1 "nonimmediate_operand"))]
++  "TARGET_HIFI_VFPU"
++{
++  if (MEM_P (operands[1]))
++    {
++      rtx dst = register_operand (operands[0], V2SFmode)
++		? operands[0] : gen_reg_rtx (V2SFmode);
++      rtx e0 = gen_reg_rtx (SFmode), e1 = gen_reg_rtx (SFmode);
++      emit_move_insn (e0, adjust_address (operands[1], SFmode, 0));
++      emit_move_insn (e1, adjust_address (operands[1], SFmode, 4));
++      emit_insn (gen_rtx_SET (dst, gen_rtx_VEC_CONCAT (V2SFmode, e0, e1)));
++      if (dst != operands[0])
++	emit_move_insn (operands[0], dst);
++    }
++  else
++    {
++      rtx src = force_reg (V2SFmode, operands[1]);
++      rtx e0 = gen_reg_rtx (SFmode), e1 = gen_reg_rtx (SFmode);
++      emit_insn (gen_vec_extractv2sfsf (e0, src, const0_rtx));
++      emit_insn (gen_vec_extractv2sfsf (e1, src, const1_rtx));
++      emit_move_insn (adjust_address (operands[0], SFmode, 0), e0);
++      emit_move_insn (adjust_address (operands[0], SFmode, 4), e1);
++    }
++  DONE;
++})
++
++;; Streaming unaligned loads (xtensa_fp_la_streams makes them, in
++;; zero-overhead loops): AE_LA64.PP primes alignment register u<1> from the
++;; aligned 8 bytes holding [%0]; each AE_LA32X2.IP then returns the next
++;; two floats, at any 4-byte alignment, and adds 8 to the address.  The
++;; first load reads up to 4 bytes before the array, the last up to 4 bytes
++;; after it.
++
++(define_insn "hifi_la_prime"
++  [(unspec_volatile [(match_operand:SI 0 "register_operand" "a")
++		     (match_operand:SI 1 "const_int_operand" "")]
++		    UNSPECV_LA_PRIME)]
++  "TARGET_HIFI_VFPU"
++  "ae_la64.pp\tu%1, %0"
++  [(set_attr "type"	"fload")
++   (set_attr "mode"	"none")
++   (set_attr "length"	"3")])
++
++(define_insn "hifi_la32x2_ip"
++  [(set (match_operand:V2SF 0 "register_operand" "=f")
++	(unspec_volatile:V2SF
++	  [(mem:V2SF (match_operand:SI 1 "register_operand" "+a"))
++	   (match_operand:SI 2 "const_int_operand" "")]
++	  UNSPECV_LA32X2))
++   (set (match_dup 1)
++	(plus:SI (match_dup 1) (const_int 8)))]
++  "TARGET_HIFI_VFPU"
++  "ae_la32x2.ip\t%0, u%2, %1"
++  [(set_attr "type"	"fload")
++   (set_attr "mode"	"SF")
++   (set_attr "length"	"3")])
++
 +;; Reductions: element 0 + element 1 (H + L), the result in L.
 +(define_code_iterator v2sf_reduc [plus smin smax])
 +(define_code_attr v2sf_reduc_name [(plus "plus") (smin "smin") (smax "smax")])
@@ -1624,7 +1978,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  ;; 64-bit floating point moves
  
  (define_expand "movdf"
-@@ -2308,6 +2813,24 @@
+@@ -2308,6 +2878,24 @@
     (set_attr "mode"	"none")
     (set_attr "length"	"3")])
  
@@ -1649,7 +2003,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  (define_insn "zero_cost_loop_end"
    [(set (pc)
  	(if_then_else (ne (match_operand:SI 2 "nonimmediate_operand" "0,0")
-@@ -2648,7 +3171,7 @@
+@@ -2648,7 +3236,7 @@
  })
  
  (define_insn "call_value_internal"
@@ -1658,7 +2012,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.md b/gcc/config/xtensa/xtensa.md
  	(call (mem (match_operand:SI 1 "call_insn_operand" "nir"))
  	      (match_operand 2 "" "i")))]
    "!SIBLING_CALL_P (insn)"
-@@ -2690,7 +3213,7 @@
+@@ -2690,7 +3278,7 @@
  })
  
  (define_insn "sibcall_value_internal"

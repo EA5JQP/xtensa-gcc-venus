@@ -75,8 +75,14 @@ Floating point:
 - Float loops are vectorized 2-wide (2 floats per AE_DR register) at `-O3`, and the
   cheap cases at `-O2`. Measured in the simulator (cycles per element, vectorized
   vs scalar): add, multiply, axpy 3.6 vs 7.1. Reductions (dot product, max) need
-  `-ffast-math` (dot 2.1 vs 4.1); with strict C semantics they stay scalar. Arrays
-  must be 8-byte aligned for the vector loop (GCC checks at run time otherwise).
+  `-ffast-math` (dot 2.1 vs 4.1); with strict C semantics they stay scalar.
+  Arrays don't need to be 8-byte aligned: GCC aligns one by peeling an iteration
+  and reads the others with HiFi4's streaming aligning loads (`ae_la32x2.ip`),
+  one instruction per vector, so a 32-tap FIR runs at 99 cycles per output
+  against 143 scalar. Such a loop reads up to 4 bytes before and after each
+  array. An aligned stream would be about 0.5 cycles per element faster
+  (`vadd` 3.6 vs 4.1); with `-funroll-loops` GCC checks the alignment at run time
+  instead and vectorizes only aligned arrays.
   `float __attribute__((vector_size(8)))` values are passed and returned in memory,
   as with xt-clang.
 
