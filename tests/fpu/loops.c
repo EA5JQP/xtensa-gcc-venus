@@ -42,6 +42,23 @@ NI void interleave(float *y, const float *a, const float *b, int n)
 { for (int i = 0; i < n; i++) { y[2 * i] = a[i]; y[2 * i + 1] = b[i] * 2.0f; } }
 NI int early(const int *a, int n)
 { for (int i = 0; i < n; i++) if (a[i] == 777) return i; return -1; }
+/* A loop with a call or an asm that runs a zero-overhead loop of its own:
+   the outer loop must not be one (one set of LBEG/LEND/LCOUNT). */
+NI int inner(const int *a, int n)
+{ int s = 0; for (int i = 0; i < n; i++) s += a[i] ^ 7; return s; }
+NI int calls(const int *a, int n)
+{ int s = 0; for (int i = 0; i < n; i++) s += inner(a + i, 5) + i; return s; }
+NI int asmloop(int n)
+{
+	int s = 0;
+	for (int i = 0; i < n; i++) {
+		int t;
+		__asm__ volatile ("movi %0, 0\n\tloopnez %1, 1f\n\taddi %0, %0, 1\n1:"
+				  : "=&a" (t) : "a" (3));
+		s += t + i;
+	}
+	return s;
+}
 
 int main(void)
 {
@@ -67,6 +84,7 @@ int main(void)
 		if (m > 0) { fill(fy, 0.25f, m); f0 = fy[m - 1]; interleave(fy, fa, fb, m); i0 = fy[2 * m - 2]; i1 = fy[2 * m - 1]; }
 		printf("  stride2=%a back=%a fill=%a inter=%a,%a\n", (double)stride2(fa, n),
 		       (double)backwards(fa, n > 1000 ? 1000 : n), (double)f0, (double)i0, (double)i1);
+		printf("  calls=%d asmloop=%d\n", calls(ia, n > 1000 ? 1000 : n), asmloop(n));
 	}
 	return 0;
 }

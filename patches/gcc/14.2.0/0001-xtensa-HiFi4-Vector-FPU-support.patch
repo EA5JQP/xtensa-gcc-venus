@@ -981,13 +981,23 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
        return false;
      }
  
-+  if (loop->incoming_dest != loop->head)
-+    return hwloop_optimize_bottom_entry (loop);
-+
++  /* A call or an asm may run a zero-overhead loop of its own, and there
++     is only one set of LBEG/LEND/LCOUNT: this loop would stop after the
++     first iteration.  Before the bottom-entry case, which needs it too.  */
    if (loop->has_call || loop->has_asm)
      {
        if (dump_file)
-@@ -5148,6 +5836,260 @@
+@@ -5001,6 +5689,9 @@
+       return false;
+     }
+ 
++  if (loop->incoming_dest != loop->head)
++    return hwloop_optimize_bottom_entry (loop);
++
+   /* Scan all the blocks to make sure they don't use iter_reg.  */
+   if (loop->iter_reg_used || loop->iter_reg_used_outside)
+     {
+@@ -5148,6 +5839,260 @@
      reorg_loops (false, &xtensa_doloop_hooks);
  }
  
@@ -1248,7 +1258,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  /* Implement the TARGET_MACHINE_DEPENDENT_REORG pass.  */
  
  static void
-@@ -5161,6 +6103,17 @@
+@@ -5161,6 +6106,17 @@
  
    /* Doloop optimization.  */
    xtensa_reorg_loops ();
@@ -1266,7 +1276,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  }
  
  /* Update register usage after having seen the compiler flags.  */
-@@ -5180,6 +6133,18 @@
+@@ -5180,6 +6136,18 @@
  	call_used_regs[i] = !!(call_used_regs[i] & c_mask);
      }
  
