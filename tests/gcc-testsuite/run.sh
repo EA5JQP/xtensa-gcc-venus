@@ -19,11 +19,16 @@ out=$(cd "$out" && pwd)
 build=/work/work/xtensa-venus-elf/build/build-cc-gcc-final/gcc
 newlib=/work/x-tools/xtensa-venus-elf/xtensa-venus-elf
 # The build tree's site.exp names the target (xtensa-venus-elf). Without it
-# DejaGnu would test for the host: every result would be wrong. It is made by
-# "make site.exp" in the gcc build directory (reconfiguring removes it).
-[ -f "$tree${build#/work}/site.exp" ] || {
-    echo "No site.exp in the build tree: run 'make site.exp' in ${build#/work/}" >&2
-    exit 1; }
+# DejaGnu would test for the host: every result would be wrong. A fresh build
+# doesn't have it (and reconfiguring removes it): make it in the build image.
+if [ ! -f "$tree${build#/work}/site.exp" ]; then
+    podman run --rm --userns=keep-id --security-opt label=disable -v "$tree:/work" \
+        -w "$build" xtensa-gcc-build sh -c \
+        'PATH=/work/work/xtensa-venus-elf/buildtools/bin:$PATH make site.exp' >/dev/null 2>&1 || true
+    grep -q 'target_triplet xtensa-venus-elf' "$tree${build#/work}/site.exp" 2>/dev/null || {
+        echo "No site.exp for xtensa-venus-elf in ${build#/work/} ('make site.exp' failed)" >&2
+        exit 1; }
+fi
 podman run --rm --userns=keep-id --security-opt label=disable \
     -v "$tree:/work" -v "$here:/harness:ro" -v "$out:/out" -w /out \
     -e XGCC="$build/xgcc -B$build/ -isystem $newlib/include" \

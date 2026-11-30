@@ -4,6 +4,36 @@ GNU toolchain for the Xtensa HiFi4 DSP core `venus_hifi4` of the ListenAI CSK6
 (GCC 14.2, binutils 2.43.1, newlib 4.5; target `xtensa-venus-elf`), plus the
 runtime pieces needed to build bare-metal and XOS code without Cadence's tools.
 
+## What it is and how it works
+
+The CSK6's HiFi4 DSP is normally programmed with Cadence's licensed compiler
+(xt-clang). This project builds firmware for it with free tools instead; it is
+what builds the open DSP audio firmware of the c62 radio
+([c62dsp](https://github.com/EA5JQP/c62dsp)).
+
+1. **Upstream GNU tools.** `build.sh` builds GCC, binutils and newlib with
+   crosstool-NG in a container. Nothing is downloaded from Cadence.
+2. **The core's description.** Cadence generates a configuration overlay for each
+   Xtensa core (`overlay/`). It tells binutils every instruction of this core,
+   HiFi4 and FLIX bundles included, and GCC the core's options (loops, multiplier,
+   windowed ABI, ...). With only this, GCC would still treat floats in software.
+3. **A GCC patch** (`patches/gcc/`) adds what the overlay can't:
+   - `float` on the HiFi4 FPU, with Cadence's calling convention, so code and
+     libraries built with xt-clang link with code built here;
+   - 2 x float vectorization of plain C loops;
+   - zero-overhead loops, post-increment loads/stores, inline `sqrtf`, and fixes
+     found by GCC's testsuite.
+4. **Runtime pieces:** Cadence's MIT-licensed headers and HAL sources (`cadence/`),
+   GCC versions of the core intrinsics headers (`compat/`), and `hwfp/`, small
+   SIMD routines in assembly.
+5. **Testing:** GCC's C testsuite, ABI and arithmetic checks against xt-clang and
+   vectorizer tests run in Cadence's simulator (`tests/`), and the firmware runs on
+   the radio.
+
+Not covered: HiFi4 intrinsics in C and FLIX bundling, which only Cadence's
+compilers generate. Such code can be written in assembly (binutils knows all of
+it) or built with xt-clang and linked in.
+
 ## Build
 
 ```sh
