@@ -73,16 +73,18 @@ Floating point:
 - GCC contracts `a * b + c` into `madd.s` (`-ffp-contract=fast`, GCC's default for
   GNU C); xt-clang doesn't. Use `-ffp-contract=off` for identical results.
 - Float loops are vectorized 2-wide (2 floats per AE_DR register) at `-O3`, and the
-  cheap cases at `-O2`. Measured in the simulator (cycles per element, vectorized
-  vs scalar): add, multiply, axpy 3.6 vs 7.1. Reductions (dot product, max) need
-  `-ffast-math` (dot 2.1 vs 4.1); with strict C semantics they stay scalar.
+  cheap cases at `-O2`. Measured on the radio (cycles per element, vectorized vs
+  scalar): add, multiply 4.2 vs 7.1, axpy 3.7 vs 7.1. Reductions need `-ffast-math`
+  (with strict C semantics they stay scalar): sums get two accumulators, so a dot
+  product runs at 1.8 vs 4.4 and a 32-tap FIR at 91 vs 143 cycles per output;
+  max 1.2 vs 2.2.
   Arrays don't need to be 8-byte aligned: GCC aligns one by peeling an iteration
   and reads the others with HiFi4's streaming aligning loads (`ae_la32x2.ip`),
-  one instruction per vector, so a 32-tap FIR runs at 99 cycles per output
-  against 143 scalar. Such a loop reads up to 4 bytes before and after each
-  array. An aligned stream would be about 0.5 cycles per element faster
-  (`vadd` 3.6 vs 4.1); with `-funroll-loops` GCC checks the alignment at run time
-  instead and vectorizes only aligned arrays.
+  one instruction per vector, at the same speed for any alignment. Such a loop
+  reads up to 4 bytes before and after each array. Aligned loads would be a bit
+  faster when the data happens to be aligned (add 3.7 instead of 4.2); with
+  `-funroll-loops` GCC checks the alignment at run time instead and vectorizes
+  only aligned arrays.
   `float __attribute__((vector_size(8)))` values are passed and returned in memory,
   as with xt-clang.
 

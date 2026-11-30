@@ -41,6 +41,9 @@ accesses, and in zero-overhead loops a late pass turns the loads into
 HiFi4's streaming aligning loads (AE_LA64.PP before the loop, one
 AE_LA32X2.IP per vector).  Without -funroll-loops (unrolled loops aren't
 zero-overhead loops) the vectorizer then needs no aligned arrays.
+Vectorized loops with a sum (dot products, FIR filters) are unrolled twice
+for two accumulators, which hides the latency of MADD.S and of the
+loads; minimums and maximums are not.
 
 SPDX-FileCopyrightText: 2026 ea5jqp
 SPDX-License-Identifier: GPL-3.0-or-later
@@ -104,7 +107,16 @@ diff -ruN a/gcc/config/xtensa/predicates.md b/gcc/config/xtensa/predicates.md
 diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 --- a/gcc/config/xtensa/xtensa.cc
 +++ b/gcc/config/xtensa/xtensa.cc
-@@ -144,6 +144,18 @@
+@@ -57,6 +57,8 @@
+ #include "rtl-iter.h"
+ #include "insn-attr.h"
+ #include "tree-pass.h"
++#include "cfgloop.h"
++#include "tree-vectorizer.h"
+ #include "print-rtl.h"
+ #include <math.h>
+ 
+@@ -144,6 +146,19 @@
  static rtx xtensa_function_value (const_tree, const_tree, bool);
  static rtx xtensa_libcall_value (machine_mode, const_rtx);
  static bool xtensa_function_value_regno_p (const unsigned int);
@@ -120,10 +132,11 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +					      tree, int);
 +static bool xtensa_support_vector_misalignment (machine_mode, const_tree,
 +						int, bool);
++static vector_costs *xtensa_vectorize_create_costs (vec_info *, bool);
  static unsigned int xtensa_function_arg_boundary (machine_mode,
  						  const_tree);
  static void xtensa_init_builtins (void);
-@@ -243,7 +255,7 @@
+@@ -243,7 +258,7 @@
  #define TARGET_FUNCTION_VALUE_REGNO_P xtensa_function_value_regno_p
  
  #undef TARGET_SPLIT_COMPLEX_ARG
@@ -132,7 +145,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  #undef TARGET_MUST_PASS_IN_STACK
  #define TARGET_MUST_PASS_IN_STACK must_pass_in_stack_var_size
  #undef TARGET_FUNCTION_ARG_ADVANCE
-@@ -303,6 +315,21 @@
+@@ -303,6 +318,23 @@
  #undef TARGET_ASM_OUTPUT_ADDR_CONST_EXTRA
  #define TARGET_ASM_OUTPUT_ADDR_CONST_EXTRA xtensa_output_addr_const_extra
  
@@ -150,11 +163,13 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +#undef TARGET_VECTORIZE_SUPPORT_VECTOR_MISALIGNMENT
 +#define TARGET_VECTORIZE_SUPPORT_VECTOR_MISALIGNMENT \
 +  xtensa_support_vector_misalignment
++#undef TARGET_VECTORIZE_CREATE_COSTS
++#define TARGET_VECTORIZE_CREATE_COSTS xtensa_vectorize_create_costs
 +
  #undef TARGET_LEGITIMATE_CONSTANT_P
  #define TARGET_LEGITIMATE_CONSTANT_P xtensa_legitimate_constant_p
  
-@@ -673,6 +700,193 @@
+@@ -673,6 +705,193 @@
  }
  
  
@@ -348,7 +363,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  /* Make normal rtx_code into something we can index from an array.  */
  
  static enum internal_test
-@@ -2681,8 +2895,11 @@
+@@ -2681,8 +2900,11 @@
  /* Implement TARGET_CANNOT_FORCE_CONST_MEM.  */
  
  static bool
@@ -361,7 +376,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    return xtensa_tls_referenced_p (x);
  }
  
-@@ -2729,10 +2946,61 @@
+@@ -2729,10 +2951,61 @@
  /* Initialize CUMULATIVE_ARGS for a function.  */
  
  void
@@ -424,7 +439,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  }
  
  
-@@ -2742,10 +3010,21 @@
+@@ -2742,10 +3015,21 @@
  xtensa_function_arg_advance (cumulative_args_t cum,
  			     const function_arg_info &arg)
  {
@@ -432,8 +447,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +  int words, max, fp_nregs;
    int *arg_words;
 +  CUMULATIVE_ARGS *c = get_cumulative_args (cum);
- 
--  arg_words = &get_cumulative_args (cum)->arg_words;
++
 +  /* Like the AR registers: once an argument goes on the stack, so do all
 +     the later ones.  */
 +  fp_nregs = xtensa_fp_arg_nregs (c, arg);
@@ -443,12 +457,13 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +		    ? FP_ARG_NUM : c->fp_regs + fp_nregs);
 +      return;
 +    }
-+
+ 
+-  arg_words = &get_cumulative_args (cum)->arg_words;
 +  arg_words = &c->arg_words;
    max = MAX_ARGS_IN_REGISTERS;
  
    words = ((arg.promoted_size_in_bytes () + UNITS_PER_WORD - 1)
-@@ -2769,10 +3048,18 @@
+@@ -2769,10 +3053,18 @@
  		       bool incoming_p)
  {
    CUMULATIVE_ARGS *cum = get_cumulative_args (cum_v);
@@ -468,7 +483,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    arg_words = &cum->arg_words;
    regbase = (incoming_p ? GP_ARG_FIRST : GP_OUTGOING_ARG_FIRST);
    max = MAX_ARGS_IN_REGISTERS;
-@@ -2879,9 +3166,17 @@
+@@ -2879,9 +3171,17 @@
  	    temp = (TARGET_MAC16
  		    && (mclass == MODE_INT) && (size <= UNITS_PER_WORD));
  	  else if (GP_REG_P (regno))
@@ -488,7 +503,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  	  else if (BR_REG_P (regno))
  	    temp = (TARGET_BOOLEANS && (mode == CCmode));
  	  else
-@@ -2927,6 +3222,9 @@
+@@ -2927,6 +3227,9 @@
  static unsigned int
  xtensa_hard_regno_nregs (unsigned int regno, machine_mode mode)
  {
@@ -498,7 +513,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    if (FP_REG_P (regno))
      return CEIL (GET_MODE_SIZE (mode), UNITS_PER_FPREG);
    return CEIL (GET_MODE_SIZE (mode), UNITS_PER_WORD);
-@@ -4002,7 +4300,10 @@
+@@ -4002,7 +4305,10 @@
      type = build_pointer_type (type);
  
    /* Handle complex values as separate real and imaginary parts.  */
@@ -510,7 +525,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
      {
        tree real_part, imag_part;
  
-@@ -4718,6 +5019,9 @@
+@@ -4718,6 +5024,9 @@
  static bool
  xtensa_return_in_memory (const_tree type, const_tree fntype ATTRIBUTE_UNUSED)
  {
@@ -520,7 +535,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    return ((unsigned HOST_WIDE_INT) int_size_in_bytes (type)
  	  > (unsigned) (GP_RETURN_LAST - GP_RETURN_FIRST + 1) * UNITS_PER_WORD);
  }
-@@ -4728,6 +5032,10 @@
+@@ -4728,6 +5037,10 @@
  xtensa_function_value (const_tree valtype, const_tree func ATTRIBUTE_UNUSED,
  		       bool outgoing)
  {
@@ -531,7 +546,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    return gen_rtx_REG ((INTEGRAL_TYPE_P (valtype)
  		       && TYPE_PRECISION (valtype) < BITS_PER_WORD)
  		      ? SImode : TYPE_MODE (valtype),
-@@ -4739,6 +5047,9 @@
+@@ -4739,6 +5052,9 @@
  static rtx
  xtensa_libcall_value (machine_mode mode, const_rtx fun ATTRIBUTE_UNUSED)
  {
@@ -541,7 +556,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    return gen_rtx_REG ((GET_MODE_CLASS (mode) == MODE_INT
  		       && GET_MODE_SIZE (mode) < UNITS_PER_WORD)
  		      ? SImode : mode, GP_RETURN_FIRST);
-@@ -4749,6 +5060,8 @@
+@@ -4749,6 +5065,8 @@
  static bool
  xtensa_function_value_regno_p (const unsigned int regno)
  {
@@ -550,7 +565,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    return IN_RANGE (regno, GP_RETURN_FIRST, GP_RETURN_LAST);
  }
  
-@@ -4922,6 +5235,9 @@
+@@ -4922,6 +5240,9 @@
  static bool
  xtensa_legitimate_constant_p (machine_mode mode ATTRIBUTE_UNUSED, rtx x)
  {
@@ -560,7 +575,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    if (CONST_INT_P (x))
      return TARGET_AUTO_LITPOOLS || TARGET_CONST16
  	   || xtensa_simm12b (INTVAL (x));
-@@ -4929,15 +5245,103 @@
+@@ -4929,15 +5250,144 @@
    return !xtensa_tls_referenced_p (x);
  }
  
@@ -642,6 +657,47 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +						      misalignment, is_packed);
 +}
 +
++/* Vector costs: as the default, but a vectorized loop with a sum (a dot
++   product, a FIR filter) is unrolled twice, which gives it two
++   accumulators.  One accumulator waits for each ADD.S or MADD.S before the
++   next, and for the loads feeding it; with two, consecutive ones are
++   independent.  MIN.S and MAX.S are quick: a minimum or maximum isn't
++   unrolled (the second accumulator would only add a pointer increment).  */
++
++class xtensa_vector_costs : public vector_costs
++{
++public:
++  xtensa_vector_costs (vec_info *vinfo, bool costing_for_scalar)
++    : vector_costs (vinfo, costing_for_scalar) {}
++  void finish_cost (const vector_costs *scalar_costs) override;
++};
++
++void
++xtensa_vector_costs::finish_cost (const vector_costs *scalar_costs)
++{
++  loop_vec_info loop_vinfo = dyn_cast<loop_vec_info> (m_vinfo);
++
++  if (loop_vinfo && !m_costing_for_scalar && TARGET_HIFI_VFPU)
++    for (stmt_vec_info info : LOOP_VINFO_REDUCTIONS (loop_vinfo))
++      {
++	code_helper code
++	  = STMT_VINFO_REDUC_CODE (info_for_reduction (loop_vinfo, info));
++	if (!(code == MIN_EXPR || code == MAX_EXPR
++	      || code == code_helper (IFN_FMIN)
++	      || code == code_helper (IFN_FMAX)))
++	  m_suggested_unroll_factor = 2;
++      }
++  vector_costs::finish_cost (scalar_costs);
++}
++
++/* Implement TARGET_VECTORIZE_CREATE_COSTS.  */
++
++static vector_costs *
++xtensa_vectorize_create_costs (vec_info *vinfo, bool costing_for_scalar)
++{
++  return new xtensa_vector_costs (vinfo, costing_for_scalar);
++}
++
 +/* Implement TARGET_PASS_BY_REFERENCE: 2 x float vectors, as Cadence's
 +   compiler does (they never go in AR registers).  */
 +
@@ -667,7 +723,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
      return false;
  
    return true;
-@@ -4958,6 +5362,211 @@
+@@ -4958,6 +5408,211 @@
    return NULL;
  }
  
@@ -879,7 +935,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  /* Optimize LOOP.  */
  
  static bool
-@@ -4985,14 +5594,21 @@
+@@ -4985,14 +5640,21 @@
        return false;
      }
  
@@ -904,7 +960,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    if (loop->has_call || loop->has_asm)
      {
        if (dump_file)
-@@ -5148,6 +5764,241 @@
+@@ -5148,6 +5810,260 @@
      reorg_loops (false, &xtensa_doloop_hooks);
  }
  
@@ -1050,12 +1106,26 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +	    if (pairs[b].p && REGNO (pairs[b].p) == REGNO (p))
 +	      mine.safe_push (b);
 +	  n = mine.length ();
-+	  /* K = 0 .. N-1 in program order (of the later load).  */
++	  /* By K, which must be 0 .. N-1.  The streaming loads go together,
++	     in that order, after the last of all the loads (AT), which must
++	     come before every vector.  */
++	  for (unsigned j = 1; j < mine.length (); j++)
++	    for (unsigned m = j; m > 0
++		 && pairs[mine[m - 1]].k > pairs[mine[m]].k; m--)
++	      std::swap (mine[m - 1], mine[m]);
++	  rtx_insn *at = NULL;
++	  int first_vec = INT_MAX;
 +	  for (unsigned j = 0; j < mine.length () && ok; j++)
-+	    if (pairs[mine[j]].k != (HOST_WIDE_INT) j
-+		|| (j && DF_INSN_LUID (pairs[mine[j]].last)
-+			 <= DF_INSN_LUID (pairs[mine[j - 1]].last)))
-+	      ok = false;
++	    {
++	      xtensa_la_pair &pr = pairs[mine[j]];
++	      if (pr.k != (HOST_WIDE_INT) j)
++		ok = false;
++	      if (!at || DF_INSN_LUID (pr.last) > DF_INSN_LUID (at))
++		at = pr.last;
++	      first_vec = MIN (first_vec, DF_INSN_LUID (pr.vec));
++	    }
++	  if (ok && DF_INSN_LUID (at) >= first_vec)
++	    ok = false;
 +
 +	  /* P: only the loads and one P += 8N after all of them.  */
 +	  for (i = BB_HEAD (bb); i != end && ok; i = NEXT_INSN (i))
@@ -1075,8 +1145,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +		  && rtx_equal_p (XEXP (SET_SRC (set), 0), p)
 +		  && CONST_INT_P (XEXP (SET_SRC (set), 1))
 +		  && INTVAL (XEXP (SET_SRC (set), 1)) == 8 * n
-+		  && DF_INSN_LUID (i)
-+		     > DF_INSN_LUID (pairs[mine[n - 1]].last))
++		  && DF_INSN_LUID (i) > DF_INSN_LUID (at))
 +		add = i;
 +	      else
 +		ok = false;
@@ -1087,7 +1156,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +	  /* Each E0, E1: nothing else between its load and the vector, and
 +	     before the load or after the vector nothing reads it (a loop-
 +	     carried value) unless the register is V's.  V: nothing between
-+	     the later load, where it is now set, and the vector.  */
++	     its later load and the vector (it is now set at AT).  */
 +	  for (unsigned j = 0; j < mine.length () && ok; j++)
 +	    {
 +	      xtensa_la_pair &pr = pairs[mine[j]];
@@ -1125,11 +1194,17 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +	    continue;
 +
 +	  emit_insn_before (gen_hifi_la_prime (p, GEN_INT (streams)), start);
++	  rtx_insn *after = at;
 +	  for (unsigned j = 0; j < mine.length (); j++)
 +	    {
 +	      xtensa_la_pair &pr = pairs[mine[j]];
-+	      emit_insn_after (gen_hifi_la32x2_ip (pr.v, p, GEN_INT (streams)),
-+			       pr.last);
++	      after = emit_insn_after (gen_hifi_la32x2_ip (pr.v, p,
++							   GEN_INT (streams)),
++				       after);
++	    }
++	  for (unsigned j = 0; j < mine.length (); j++)
++	    {
++	      xtensa_la_pair &pr = pairs[mine[j]];
 +	      delete_insn (pr.ld0);
 +	      delete_insn (pr.ld1);
 +	      delete_insn (pr.vec);
@@ -1146,7 +1221,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  /* Implement the TARGET_MACHINE_DEPENDENT_REORG pass.  */
  
  static void
-@@ -5161,6 +6012,17 @@
+@@ -5161,6 +6077,17 @@
  
    /* Doloop optimization.  */
    xtensa_reorg_loops ();
@@ -1164,7 +1239,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  }
  
  /* Update register usage after having seen the compiler flags.  */
-@@ -5180,6 +6042,18 @@
+@@ -5180,6 +6107,18 @@
  	call_used_regs[i] = !!(call_used_regs[i] & c_mask);
      }
  
