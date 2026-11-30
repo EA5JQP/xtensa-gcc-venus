@@ -43,7 +43,8 @@ AE_LA32X2.IP per vector).  Without -funroll-loops (unrolled loops aren't
 zero-overhead loops) the vectorizer then needs no aligned arrays.
 Vectorized loops with a sum (dot products, FIR filters) are unrolled twice
 for two accumulators, which hides the latency of MADD.S and of the
-loads; minimums and maximums are not.
+loads; minimums and maximums are not.  Loops with streaming loads are
+unrolled twice too: the other copy hides their extra cycle of latency.
 
 SPDX-FileCopyrightText: 2026 ea5jqp
 SPDX-License-Identifier: GPL-3.0-or-later
@@ -447,7 +448,8 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +  int words, max, fp_nregs;
    int *arg_words;
 +  CUMULATIVE_ARGS *c = get_cumulative_args (cum);
-+
+ 
+-  arg_words = &get_cumulative_args (cum)->arg_words;
 +  /* Like the AR registers: once an argument goes on the stack, so do all
 +     the later ones.  */
 +  fp_nregs = xtensa_fp_arg_nregs (c, arg);
@@ -457,8 +459,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +		    ? FP_ARG_NUM : c->fp_regs + fp_nregs);
 +      return;
 +    }
- 
--  arg_words = &get_cumulative_args (cum)->arg_words;
++
 +  arg_words = &c->arg_words;
    max = MAX_ARGS_IN_REGISTERS;
  
@@ -575,7 +576,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    if (CONST_INT_P (x))
      return TARGET_AUTO_LITPOOLS || TARGET_CONST16
  	   || xtensa_simm12b (INTVAL (x));
-@@ -4929,15 +5250,144 @@
+@@ -4929,15 +5250,170 @@
    return !xtensa_tls_referenced_p (x);
  }
  
@@ -657,26 +658,52 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
 +						      misalignment, is_packed);
 +}
 +
-+/* Vector costs: as the default, but a vectorized loop with a sum (a dot
-+   product, a FIR filter) is unrolled twice, which gives it two
-+   accumulators.  One accumulator waits for each ADD.S or MADD.S before the
-+   next, and for the loads feeding it; with two, consecutive ones are
-+   independent.  MIN.S and MAX.S are quick: a minimum or maximum isn't
-+   unrolled (the second accumulator would only add a pointer increment).  */
++/* Vector costs: as the default, but some vectorized loops are unrolled
++   twice, so that two independent copies hide latencies:
++   - a loop with a sum (a dot product, a FIR filter) gets two accumulators.
++     One accumulator waits for each ADD.S or MADD.S before the next, and for
++     the loads feeding it; with two, consecutive ones are independent.
++     MIN.S and MAX.S are quick: a minimum or maximum alone isn't unrolled.
++   - a loop with unaligned loads (streaming AE_LA32X2.IP, a cycle more
++     latency than AE_L32X2): the other copy's loads and operations fill the
++     wait, so it runs at least as fast as with aligned loads.  */
 +
 +class xtensa_vector_costs : public vector_costs
 +{
 +public:
 +  xtensa_vector_costs (vec_info *vinfo, bool costing_for_scalar)
-+    : vector_costs (vinfo, costing_for_scalar) {}
++    : vector_costs (vinfo, costing_for_scalar), m_unaligned_loads (false) {}
++  unsigned int add_stmt_cost (int count, vect_cost_for_stmt kind,
++			      stmt_vec_info stmt_info, slp_tree node,
++			      tree vectype, int misalign,
++			      vect_cost_model_location where) override;
 +  void finish_cost (const vector_costs *scalar_costs) override;
++
++private:
++  /* Unaligned vector loads in the loop body.  */
++  bool m_unaligned_loads;
 +};
++
++unsigned int
++xtensa_vector_costs::add_stmt_cost (int count, vect_cost_for_stmt kind,
++				    stmt_vec_info stmt_info, slp_tree node,
++				    tree vectype, int misalign,
++				    vect_cost_model_location where)
++{
++  if (kind == unaligned_load && where == vect_body)
++    m_unaligned_loads = true;
++  return vector_costs::add_stmt_cost (count, kind, stmt_info, node, vectype,
++				      misalign, where);
++}
 +
 +void
 +xtensa_vector_costs::finish_cost (const vector_costs *scalar_costs)
 +{
 +  loop_vec_info loop_vinfo = dyn_cast<loop_vec_info> (m_vinfo);
 +
++  if (loop_vinfo && !m_costing_for_scalar && TARGET_HIFI_VFPU
++      && m_unaligned_loads)
++    m_suggested_unroll_factor = 2;
 +  if (loop_vinfo && !m_costing_for_scalar && TARGET_HIFI_VFPU)
 +    for (stmt_vec_info info : LOOP_VINFO_REDUCTIONS (loop_vinfo))
 +      {
@@ -723,7 +750,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
      return false;
  
    return true;
-@@ -4958,6 +5408,211 @@
+@@ -4958,6 +5434,211 @@
    return NULL;
  }
  
@@ -935,7 +962,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  /* Optimize LOOP.  */
  
  static bool
-@@ -4985,14 +5640,21 @@
+@@ -4985,14 +5666,21 @@
        return false;
      }
  
@@ -960,7 +987,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
    if (loop->has_call || loop->has_asm)
      {
        if (dump_file)
-@@ -5148,6 +5810,260 @@
+@@ -5148,6 +5836,260 @@
      reorg_loops (false, &xtensa_doloop_hooks);
  }
  
@@ -1221,7 +1248,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  /* Implement the TARGET_MACHINE_DEPENDENT_REORG pass.  */
  
  static void
-@@ -5161,6 +6077,17 @@
+@@ -5161,6 +6103,17 @@
  
    /* Doloop optimization.  */
    xtensa_reorg_loops ();
@@ -1239,7 +1266,7 @@ diff -ruN a/gcc/config/xtensa/xtensa.cc b/gcc/config/xtensa/xtensa.cc
  }
  
  /* Update register usage after having seen the compiler flags.  */
-@@ -5180,6 +6107,18 @@
+@@ -5180,6 +6133,18 @@
  	call_used_regs[i] = !!(call_used_regs[i] & c_mask);
      }
  

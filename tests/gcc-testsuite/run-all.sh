@@ -29,6 +29,8 @@ split() {
     echo xtensa.exp
     split dg.exp gcc.dg 4
 } > "$out/chunks"
+# site.exp once, before the parallel runs (see run.sh)
+"$here"/run.sh "$tree" --prepare
 # one line per chunk: number, then the runtest argument
 awk '{ print NR "\t" $0 }' "$out/chunks" |
     xargs -P "$jobs" -L 1 -d '\n' sh -c '
