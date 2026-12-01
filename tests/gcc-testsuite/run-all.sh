@@ -39,3 +39,10 @@ awk '{ print NR "\t" $0 }' "$out/chunks" |
 python3 "$tree/work/xtensa-venus-elf/src/gcc/contrib/dg-extract-results.py" \
     "$out"/chunk*/gcc.sum > "$out/gcc.sum"
 grep -A12 '=== gcc Summary ===' "$out/gcc.sum"
+# Every program built: no call or loop that could break a zero-overhead loop
+echo
+n=$(find "$out" -name '*.elf' | wc -l)
+find "$out" -name '*.elf' -print0 | xargs -0 -r -n 500 "$here"/../check-hwloops.py |
+    awk -v n="$n" '/problem\(s\)$/ { f += $1; p += $3; next } { print }
+         END { printf "check-hwloops: %d of %d programs checked, %d problems\n", f, n, p
+               exit p > 0 || f != n }'

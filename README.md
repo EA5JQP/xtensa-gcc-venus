@@ -127,6 +127,13 @@ max, FIR) against scalar builds in the same simulator: lengths 0 to 37,
 misaligned arrays, bit-exact with `-ffp-contract=off`; it prints cycles per element.
 It uses the build tree's compiler and the image of `tests/gcc-testsuite`.
 
+`tests/check-hwloops.py FILE.elf...` checks the zero-overhead loops of compiled
+programs: there is one set of loop registers, so nothing inside a loop may run a
+loop of its own (a call, an inner loop) and then fall through into the loop's
+end. It found a miscompile in a loop around an inline-assembly kernel. Run it on
+your firmware after changing the compiler; `run-all.sh` runs it on every test
+program.
+
 `tests/gcc-testsuite/` runs GCC's C testsuite (c-torture, ieee, builtins,
 gcc.dg, gcc.dg/torture, gcc.target/xtensa) in the same simulator, in parallel:
 
